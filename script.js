@@ -2,10 +2,12 @@
 // CONSTANTS & CONFIG
 // ============================================================================
 const CONSTANTS = {
-    VERSION: 4,
+    VERSION: 5,
     
     SIGNAL: {
-        WARMUP_FRAMES: 30,
+        WARMUP_SECONDS: 0.65,
+        MAX_GAP_MS: 400,
+        MIN_BRIGHTNESS: 4,
         NORMALIZATION_WINDOW: 120,
         GAIN_SMOOTHING: 0.95,
         TARGET_GAIN_RANGE: 0.7,
@@ -77,22 +79,37 @@ const CONSTANTS = {
     },
 
     FFT: {
-        BUFFER_SIZE: 256,
+        BUFFER_SIZE: 256,        // Uniform samples *after* interpolation
+        WINDOW_MS: 5000,
+        MIN_WINDOW_MS: 2600,
+        UPDATE_MS: 200,
         MIN_BPM: 30,
         MAX_BPM: 240,
-        // Minimum spectral peak-to-mean ratio for the FFT estimate to be
-        // trusted. Finger-on signals measure >9; noise / no-finger frames <2.
+        // Minimum in-band spectral peak-to-mean ratio for the FFT estimate.
         MIN_PEAK_RATIO: 4
+    },
+
+    // Heuristics for the synthetic and camera-frame regression scenarios.
+    QUALITY: {
+        SHORT_WINDOW_SECONDS: 2.8,
+        MIN_CYCLES: 2.45,
+        SPARSE_FRAMES_PER_CYCLE: 6,
+        MIN_CORRELATION: 0.68,
+        SPARSE_MIN_CORRELATION: 0.44,
+        MIN_TONE_POWER: 0.48,
+        SPARSE_MIN_TONE_POWER: 0.38,
+        RATE_TOLERANCE: 0.035,
+        RECHECK_TOLERANCE: 0.08
     },
 
     DISPLAY: {
         WINDOW_SECONDS: 10,
-        HISTORY_SECONDS: 20
+        HISTORY_SECONDS: 30
     }
 };
 
 // Must match CACHE_NAME in sw.js — used for the version display in Settings.
-const APP_CACHE = 'pulse-v12';
+const APP_CACHE = 'pulse-v13';
 
 const Config = {
     showPreview: true,
@@ -127,6 +144,24 @@ const Config = {
 };
 
 const DOM = {
+    meter: document.getElementById('meter'),
+    cameraError: document.getElementById('cameraError'),
+    captureControls: document.getElementById('captureControls'),
+    measureBtn: document.getElementById('measureBtn'),
+    measureIcon: document.getElementById('measureIcon'),
+    deleteOldestLabel: document.getElementById('deleteOldestLabel'),
+    measureLabel: document.getElementById('measureLabel'),
+    demoLabel: document.getElementById('demoLabel'),
+    timerDisplay: document.getElementById('timerDisplay'),
+    signalStatus: document.getElementById('signalStatus'),
+    minBpmDisplay: document.getElementById('minBpmDisplay'),
+    avgBpmDisplay: document.getElementById('avgBpmDisplay'),
+    maxBpmDisplay: document.getElementById('maxBpmDisplay'),
+    simControls: document.getElementById('simControls'),
+    windowSelect: document.getElementById('windowSelect'),
+    expandBtn: document.getElementById('expandBtn'),
+    expandIcon: document.getElementById('expandIcon'),
+    canvasContainer: document.getElementById('canvasContainer'),
     video: document.getElementById('videoElement'),
     ppgCanvas: document.getElementById('ppgCanvas'),
     previewCanvas: document.getElementById('previewCanvas'),
@@ -193,9 +228,13 @@ const AppState = {
     simBpm: CONSTANTS.SIMULATION.DEFAULT_BPM,
     history: [],          // trimmed display buffer (last HISTORY_SECONDS only)
     recording: [],        // full-resolution capture buffer — what gets saved
-    savedCurrent: false,  // true once the current capture has been persisted
+    savedCurrent: null,  // ID of the saved capture, or null
+    reviewId: null,
     reviewData: null,
     reviewOffset: 0,
+    windowSeconds: CONSTANTS.DISPLAY.WINDOW_SECONDS,
+    status: '',
+    stats: null,
 
     addHistoryPoint(time, val, threshold, isBeat, bpm) {
         // One shared point object goes into both buffers: the display buffer is
@@ -209,12 +248,15 @@ const AppState = {
             this.history.shift();
         }
         this.recording.push(point);
+        this.stats.add(bpm);
     },
 
     clearHistory() {
+        this.status = '';
+        this.stats = new SessionStats();
         this.history = [];
         this.recording = [];
-        this.savedCurrent = false;
+        this.savedCurrent = null;
         this.totalTime = 0;
         this.lastTime = null;
     }
@@ -226,9 +268,14 @@ const AppState = {
 const Camera = {
     stream: null,
     torchSupported: false,
-    
+    ready: false,
+    callback: null,
+
     async start() {
         try {
+            if (!navigator.mediaDevices?.getUserMedia) {
+                throw new Error('Open Pulse over HTTPS in a browser with camera support.');
+            }
             this.stream = await navigator.mediaDevices.getUserMedia({
                 video: {
                     facingMode: 'environment',
@@ -237,47 +284,125 @@ const Camera = {
                     frameRate: { ideal: 60 }
                 }
             });
-            
             DOM.video.srcObject = this.stream;
             await DOM.video.play();
-            
             const track = this.stream.getVideoTracks()[0];
-            const capabilities = track.getCapabilities?.() || {};
-            this.torchSupported = capabilities.torch === true;
-            
+            this.torchSupported = !!track.getCapabilities?.().torch;
             if (this.torchSupported) {
-                await track.applyConstraints({ advanced: [{ torch: true }] });
-                DOM.torchWarning.classList.add('hidden');
-            } else {
-                DOM.torchWarning.classList.remove('hidden');
+                try {
+                    await track.applyConstraints({ advanced: [{ torch: true }] });
+                    this.torchSupported = track.getSettings().torch !== false;
+                } catch {
+                    // Some devices advertise torch but reject the constraint.
+                    this.torchSupported = false;
+                }
             }
-            
-            return true;
+            DOM.torchWarning.classList.toggle('hidden', this.torchSupported);
+            track.addEventListener?.('ended', () => {
+                if (this.stream?.getVideoTracks()[0] !== track) return;
+                UI.cameraError('The camera disconnected. Start again to reconnect.');
+                setMode('idle');
+            });
+            return track;
         } catch (err) {
-            console.error('Camera error:', err);
-            alert('Camera access failed: ' + err.message);
-            return false;
+            this.stop();
+            UI.cameraError(err.name === 'NotAllowedError'
+                ? 'Allow camera access in your browser settings, then try again.'
+                : 'Camera unavailable. ' + err.message);
+            return null;
         }
     },
-    
+
+    beginSampling() {
+        this.ready = true;
+        this.startTime = performance.now();
+        this.lastArrival = this.startTime;
+        this.lastMediaTime = null;
+        this.lastFrameNumber = null;
+        this.stalled = false;
+        if (!DOM.video.requestVideoFrameCallback) return;
+
+        // Use the camera's clock, not the screen refresh rate. A 15 FPS camera
+        // on a 120 Hz phone must not feed eight copies of each frame to the DSP.
+        const stream = this.stream;
+        const next = (now, metadata) => {
+            if (!this.ready || this.stream !== stream) return;
+            this.sample(now, metadata.mediaTime);
+            if (this.ready) this.callback = DOM.video.requestVideoFrameCallback(next);
+        };
+        this.callback = DOM.video.requestVideoFrameCallback(next);
+    },
+
+    tick(now) {
+        if (!this.ready) return;
+        if (!DOM.video.requestVideoFrameCallback && DOM.video.readyState >= 2) {
+            const video = DOM.video;
+            const frames = video.getVideoPlaybackQuality?.().totalVideoFrames ||
+                video.webkitDecodedFrameCount;
+            if (!frames || frames !== this.lastFrameNumber) {
+                this.lastFrameNumber = frames;
+                this.sample(now, video.currentTime);
+            }
+        }
+
+        // A stalled stream produces no callbacks. Clear the readout even if
+        // there is no next frame to trigger a gap check.
+        if (this.stalled && this.elapsed(now) - AppState.totalTime >= 1) {
+            recordSample(null, this.elapsed(now), 'stalled');
+        } else if (!this.stalled && now - this.lastArrival > CONSTANTS.SIGNAL.MAX_GAP_MS) {
+            this.stalled = true;
+            SignalProcessor.resetExposure();
+            recordSample(null, Math.max(this.elapsed(now), AppState.totalTime + 0.001), 'stalled');
+        }
+    },
+
+    elapsed(now) {
+        return Math.max(0, (now - this.startTime) / 1000);
+    },
+
+    sample(now, mediaTime) {
+        if (!Number.isFinite(mediaTime) || mediaTime === this.lastMediaTime) return;
+        const delta = mediaTime - this.lastMediaTime;
+        const gap = this.lastMediaTime === null || this.stalled || delta < 0 ||
+            delta * 1000 > CONSTANTS.SIGNAL.MAX_GAP_MS ||
+            now - this.lastArrival > CONSTANTS.SIGNAL.MAX_GAP_MS;
+        if (gap) SignalProcessor.resetExposure();
+        const seconds = gap ? Math.max(this.elapsed(now), AppState.totalTime + 0.001)
+            : AppState.totalTime + delta;
+        this.lastMediaTime = mediaTime;
+        this.lastArrival = now;
+        this.stalled = false;
+        try {
+            const frame = SignalProcessor.processFrame(DOM.video, previewCtx, gap ? 1 / 30 : delta);
+            recordSample(frame.signal, seconds, frame.reason);
+        } catch (error) {
+            this.ready = false;
+            UI.cameraError('Camera interrupted. Start again to retry.');
+            console.error(error);
+            setMode('idle');
+        }
+    },
+
     getStats(track) {
-        const s = track.getSettings();
+        const s = track.getSettings?.() || {};
         return {
-            resolution: `${s.width}x${s.height}`,
+            resolution: s.width && s.height ? `${s.width}×${s.height}` : '--',
             fps: s.frameRate ? s.frameRate.toFixed(1) : '--',
             exposure: s.exposureCompensation ?? s.exposureMode ?? '--',
             iso: s.iso ?? '--'
         };
     },
-    
+
     stop() {
+        this.ready = false;
+        if (this.callback !== null) DOM.video.cancelVideoFrameCallback?.(this.callback);
+        this.callback = null;
         if (this.stream) {
-            if (this.torchSupported) {
-                const track = this.stream.getVideoTracks()[0];
-                if (track) track.applyConstraints({ advanced: [{ torch: false }] }).catch(() => {});
-            }
-            this.stream.getTracks().forEach(t => t.stop());
+            const stream = this.stream;
             this.stream = null;
+            // Releasing the camera also releases its torch. Avoid waiting on
+            // a second constraint request while the track is shutting down.
+            stream.getTracks().forEach(t => t.stop());
             this.torchSupported = false;
         }
         DOM.video.srcObject = null;
@@ -319,15 +444,21 @@ const SignalProcessor = {
     recentValues: [],
     currentGain: 1.0,
     signalMean: 0,
-    framesSinceStart: 0,
+    warmup: 0,
+    previousGreen: null,
     simState: null,
 
     reset() {
-        this.recentValues = [];
-        this.currentGain = 1.0;
-        this.signalMean = 0;
-        this.framesSinceStart = 0;
+        this.resetExposure();
         this.resetSimulation();
+    },
+
+    resetExposure() {
+        this.recentValues = [];
+        this.currentGain = 1;
+        this.signalMean = 0;
+        this.previousGreen = null;
+        this.warmup = 0;
     },
 
     resetSimulation() {
@@ -360,30 +491,52 @@ const SignalProcessor = {
                        Math.min(CONSTANTS.SIGNAL.SIGNAL_CLAMP_MAX, normalized));
     },
     
-    processFrame(videoElement, offscreenContext) {
+    processFrame(videoElement, offscreenContext, dt = 1 / 30) {
         const size = CONSTANTS.CAMERA.PREVIEW_SIZE;
         offscreenContext.drawImage(videoElement, 0, 0, size, size);
-        const data = offscreenContext.getImageData(0, 0, size, size).data;
-        
-        let sum = 0, count = 0;
-        for (let i = 0; i < data.length; i += 16) {
-            sum += data[i + 1];
-            count++;
+        const pixels = offscreenContext.getImageData(0, 0, size, size).data;
+
+        let red = 0, green = 0, blue = 0, clipped = 0;
+        for (let i = 0; i < pixels.length; i += 4) {
+            red += pixels[i];
+            green += pixels[i + 1];
+            blue += pixels[i + 2];
+            if (pixels[i + 1] >= CONSTANTS.SIGNAL.SATURATION_THRESHOLD) clipped++;
         }
-        
-        const avg = sum / count;
-        const isSaturated = avg > CONSTANTS.SIGNAL.SATURATION_THRESHOLD;
-        
-        if (this.framesSinceStart < CONSTANTS.SIGNAL.WARMUP_FRAMES) {
-            this.signalMean = avg;
-            this.framesSinceStart++;
-            return { signal: 0, isSaturated };
+        const n = pixels.length / 4;
+        red /= n;
+        green /= n;
+        blue /= n;
+
+        // Check the image BEFORE automatic gain can amplify noise into peaks.
+        // A covered rear lens normally looks warm. Saturated red is common
+        // with the torch on, so only check clipping in the measured channel.
+        let reason = '';
+        if (clipped > n * 0.5) reason = 'bright';
+        else if (green < CONSTANTS.SIGNAL.MIN_BRIGHTNESS) reason = 'dark';
+        else if (red < green * 1.04 || red < blue * 1.04) reason = 'cover';
+        else if (this.previousGreen !== null &&
+            Math.abs(green - this.previousGreen) > Math.max(10, this.previousGreen * 0.18)) {
+            reason = 'motion';
         }
-        
-        this.signalMean = (this.signalMean * 0.95) + (avg * 0.05);
-        return { signal: this.normalize(this.signalMean - avg), isSaturated };
+
+        if (reason) {
+            this.resetExposure();
+            return { signal: null, reason };
+        }
+
+        this.previousGreen = green;
+        if (this.warmup < CONSTANTS.SIGNAL.WARMUP_SECONDS) {
+            this.warmup += dt;
+            this.signalMean = green;
+            return { signal: null, reason: 'adjusting' };
+        }
+
+        // Keep the baseline time constant independent of the actual camera FPS.
+        this.signalMean += (green - this.signalMean) * (1 - Math.exp(-dt / 0.55));
+        return { signal: this.normalize(this.signalMean - green) };
     },
-    
+
     // Synthesizes a PPG-like waveform with real-world imperfections: per-beat
     // interval jitter (HRV), per-beat amplitude variation, slow baseline
     // wander, white noise and occasional motion-artifact spikes. dt is the
@@ -530,24 +683,44 @@ const FFTAnalyzer = {
     },
 
     addSample(val, timestampMs) {
+        const last = this.timestamps.at(-1);
+        if (timestampMs <= last) return;
+        if (timestampMs - last > CONSTANTS.SIGNAL.MAX_GAP_MS) this.reset();
         this.buffer.push(val);
         this.timestamps.push(timestampMs);
-        if (this.buffer.length > CONSTANTS.FFT.BUFFER_SIZE) {
+        while (timestampMs - this.timestamps[0] > CONSTANTS.FFT.WINDOW_MS) {
             this.buffer.shift();
             this.timestamps.shift();
         }
     },
 
-    computeBPM() {
-        const N = CONSTANTS.FFT.BUFFER_SIZE;
-        if (this.buffer.length < N) return 0;
+    // Camera frames need not arrive at even intervals. Use the same uniformly
+    // spaced, centred window for periodicity and the optional spectrum.
+    window() {
+        const times = this.timestamps;
+        const spanMs = times.at(-1) - times[0];
+        if (times.length < 2 || spanMs < CONSTANTS.FFT.MIN_WINDOW_MS) return null;
+        const n = CONSTANTS.FFT.BUFFER_SIZE;
+        const values = new Float32Array(n);
+        const step = spanMs / (n - 1);
+        let mean = 0;
+        for (let i = 0, j = 1; i < n; i++) {
+            const t = times[0] + i * step;
+            while (j < times.length - 1 && times[j] < t) j++;
+            const ratio = (t - times[j - 1]) / (times[j] - times[j - 1]);
+            values[i] = this.buffer[j - 1] + ratio * (this.buffer[j] - this.buffer[j - 1]);
+            mean += values[i] / n;
+        }
+        for (let i = 0; i < n; i++) values[i] -= mean;
+        return { values, sampleRate: 1000 / step, inputRate: (times.length - 1) * 1000 / spanMs };
+    },
 
-        // Compute actual sample rate from timestamp span
-        const spanMs = this.timestamps[N - 1] - this.timestamps[0];
-        if (spanMs <= 0) return 0;
-        const sampleRate = (N - 1) / (spanMs / 1000);
+    computeBPM(window = this.window()) {
+        if (!window) return 0;
+        const N = window.values.length;
+        const { sampleRate } = window;
 
-        const mags = fftMagnitude(this.buffer);
+        const mags = fftMagnitude(window.values);
 
         const minBin = Math.ceil(CONSTANTS.FFT.MIN_BPM / 60 * N / sampleRate);
         const maxBin = Math.min(Math.floor(CONSTANTS.FFT.MAX_BPM / 60 * N / sampleRate), (N >> 1) - 1);
@@ -558,10 +731,7 @@ const FFTAnalyzer = {
             if (mags[i] > peakMag) { peakMag = mags[i]; peakBin = i; }
         }
 
-        // Signal-quality gate: a real pulse puts the spectral peak far above the
-        // in-band average (measured ratio >9 for finger-on signals, <2 for noise
-        // or a flat no-finger frame). Below the floor there's no pulse, so report
-        // 0 rather than a phantom BPM.
+        // A broad, low-contrast spectrum cannot support a precise rate.
         const meanMag = bandSum / (maxBin - minBin + 1);
         if (peakMag <= 0 || peakMag < meanMag * CONSTANTS.FFT.MIN_PEAK_RATIO) return 0;
 
@@ -590,6 +760,7 @@ const BeatDetector = {
     detectedBeats: [],
     bpm: 0,
     prevSignal: 0,
+    rising: false,
 
     reset() {
         this.lastBeatTime = Number.NEGATIVE_INFINITY;
@@ -600,6 +771,7 @@ const BeatDetector = {
         this.detectedBeats = [];
         this.bpm = 0;
         this.prevSignal = 0;
+        this.rising = false;
     },
 
     isPeak(prev, curr, threshold, runningMax) {
@@ -634,6 +806,16 @@ const BeatDetector = {
         // stale setting from before validation can't brick the readout.
         bpmWindow = Math.max(2, bpmWindow || CONSTANTS.BPM.DEFAULT_WINDOW);
 
+        if (!Number.isFinite(signal) || !Number.isFinite(timestamp) ||
+            (this.lastSampleTime !== null && timestamp - this.lastSampleTime > CONSTANTS.SIGNAL.MAX_GAP_MS) ||
+            (this.bpm && timestamp - this.lastBeatTime > 2300)) {
+            this.reset();
+        }
+        if (!Number.isFinite(signal) || !Number.isFinite(timestamp) ||
+            (this.lastSampleTime !== null && timestamp <= this.lastSampleTime)) {
+            return { isBeat: false, threshold: this.threshold, bpm: 0 };
+        }
+
         // Time-based decay so the adaptive threshold behaves the same
         // regardless of camera frame rate (torch mode often halves it).
         const dtMs = this.lastSampleTime === null ? 33 :
@@ -653,7 +835,7 @@ const BeatDetector = {
         // Fire when the previous sample was above threshold and signal is now declining.
         // Using prevSignal > threshold (not current signal) handles narrow peaks where
         // the only above-threshold sample is immediately followed by a drop below threshold.
-        if (BeatDetector.isPeak(this.prevSignal, signal, this.threshold, this.runningMax) &&
+        if (this.rising && BeatDetector.isPeak(this.prevSignal, signal, this.threshold, this.runningMax) &&
             (timestamp - this.lastBeatTime) > this.refractoryPeriod) {
 
             this.lastBeatTime = timestamp;
@@ -680,8 +862,176 @@ const BeatDetector = {
             }
         }
 
+        // A long descending edge must not count as another peak when the
+        // refractory period expires. Keep the rising edge through plateaus.
+        if (signal !== this.prevSignal) this.rising = signal > this.prevSignal;
         this.prevSignal = signal;
         return { isBeat, threshold: this.threshold, bpm: Math.round(this.bpm) };
+    }
+};
+
+// ============================================================================
+// SIGNAL QUALITY AND DISPLAY RATE
+// ============================================================================
+// Fraction of the window explained by a sinusoid at the proposed rate.
+// A high correlation at (say) three cycles alone can be a subharmonic of
+// fast pulses or flicker. Both have little energy at the proposed frequency.
+function tonePower(values, period) {
+    const angle = 2 * Math.PI / period;
+    let real = 0, imag = 0, energy = 0;
+    for (let i = 0; i < values.length; i++) {
+        const value = values[i];
+        real += value * Math.cos(angle * i);
+        imag += value * Math.sin(angle * i);
+        energy += value * value;
+    }
+    return 2 * (real * real + imag * imag) / (values.length * energy || 1);
+}
+
+// Normalised autocorrelation measures how well the waveform repeats after
+// each candidate period. Require a local peak (slow drift is not a pulse),
+// then prefer the shortest strong match over multiples of the same period.
+function periodicRate({ values, sampleRate, inputRate }) {
+    const n = values.length;
+    const { MIN_BPM, MAX_BPM } = CONSTANTS.FFT;
+    const quality = CONSTANTS.QUALITY;
+    // Include short lags in the search so faster flicker is rejected
+    // instead of reporting one of its in-range multiples.
+    const first = Math.floor(0.1 * sampleRate);
+    const last = Math.min(Math.ceil(60 * sampleRate / MIN_BPM), Math.floor(n / quality.MIN_CYCLES));
+    const scores = new Float32Array(last + 2);
+    let best = 0;
+    for (let lag = first - 1; lag <= last + 1; lag++) {
+        let xy = 0, xx = 0, yy = 0;
+        for (let i = lag; i < n; i++) {
+            const x = values[i], y = values[i - lag];
+            xy += x * y;
+            xx += x * x;
+            yy += y * y;
+        }
+        scores[lag] = xy / (Math.sqrt(xx * yy) || 1);
+    }
+    for (let lag = first; lag <= last; lag++) {
+        if (scores[lag] > scores[lag - 1] && scores[lag] >= scores[lag + 1]) {
+            best = Math.max(best, scores[lag]);
+        }
+    }
+
+    for (let lag = first; lag <= last; lag++) {
+        const score = scores[lag], left = scores[lag - 1], right = scores[lag + 1];
+        if (score < quality.SPARSE_MIN_CORRELATION || score < best * 0.70 || score <= left || score < right) continue;
+        const offset = 0.5 * (right - left) / (2 * score - left - right);
+        const bpm = 60 * sampleRate / (lag + offset);
+        if (bpm < MIN_BPM - 1 || bpm > MAX_BPM + 4 || inputRate < 3 * bpm / 60) return 0;
+
+        const power = tonePower(values, lag + offset);
+        // At high rates and low camera FPS a pulse may span only four or
+        // five actual frames. Interpolation then reduces the attainable fit.
+        const sparse = inputRate * 60 / bpm < quality.SPARSE_FRAMES_PER_CYCLE;
+        if (!sparse && score < quality.MIN_CORRELATION) continue;
+        // A pronounced secondary wave can concentrate power in the second
+        // harmonic. Require evidence of the fundamental even in that case.
+        const minPower = sparse ? quality.SPARSE_MIN_TONE_POWER : quality.MIN_TONE_POWER;
+        if (power < minPower && (power < 0.09 || score < 0.7 ||
+            tonePower(values, (lag + offset) / 2) < 0.4)) continue;
+
+        // The older part of the window can stay periodic after contact is
+        // lost. Independently check the most recent cycle for energy and fit.
+        const length = Math.max(lag, Math.round(sampleRate * 0.8));
+        function recentFit(delay) {
+            let xy = 0, xx = 0, yy = 0;
+            for (let i = n - length; i < n; i++) {
+                const x = values[i], y = values[i - delay];
+                xy += x * y;
+                xx += x * x;
+                yy += y * y;
+            }
+            if (xx < length * 0.025 ** 2 || xx < yy * 0.08) return 0;
+            return xy / (Math.sqrt(xx * yy) || 1);
+        }
+        if (recentFit(lag) < 0.3) return 0;
+
+        // During a step up in rate a multiple of the NEW period can fit
+        // the mixed window better. Withhold that half/third-rate result.
+        for (let k = 2; k * bpm <= MAX_BPM + 5; k++) {
+            if (recentFit(Math.round(lag / k)) > 0.72) return 0;
+        }
+        return Math.round(bpm);
+    }
+    return 0;
+}
+
+// Shared by live capture, demo, and replay of older recordings. The beat
+// detector tracks individual peaks. Its BPM alone is never evidence of a
+// signal, and neither is an isolated FFT peak.
+const PulseTracker = {
+    reset() {
+        BeatDetector.reset();
+        BandpassFilter.reset();
+        FFTAnalyzer.reset();
+        this.lastTime = null;
+        this.lastCheck = -Infinity;
+        this.bpm = 0;
+        this.candidate = 0;
+        this.confirmations = 0;
+        this.reason = 'searching';
+    },
+
+    process(signal, seconds) {
+        const ms = seconds * 1000;
+        if (!Number.isFinite(signal) || !Number.isFinite(ms)) {
+            if (this.lastTime !== null) this.reset();
+            return { isBeat: false, threshold: 0, bpm: 0 };
+        }
+        if (this.lastTime !== null && ms - this.lastTime > CONSTANTS.SIGNAL.MAX_GAP_MS) {
+            this.reset();
+        }
+        if (this.lastTime !== null && ms <= this.lastTime) {
+            return { isBeat: false, threshold: BeatDetector.threshold, bpm: this.bpm };
+        }
+
+        const dt = this.lastTime === null ? 1 / 30 : (ms - this.lastTime) / 1000;
+        this.lastTime = ms;
+        const filtered = BandpassFilter.process(signal, dt);
+        FFTAnalyzer.addSample(filtered, ms);
+        const peak = BeatDetector.process(signal, ms, Config.bpmCalculationWindow);
+
+        if (ms - this.lastCheck >= CONSTANTS.FFT.UPDATE_MS) {
+            this.lastCheck = ms;
+            const window = FFTAnalyzer.window();
+            let periodBpm = 0;
+            if (window) {
+                // Use recent cycles to acquire fast changes without waiting
+                // for a whole five-second window to turn over. Slower pulses
+                // need the longer buffer to demonstrate repeated cycles.
+                const count = Math.round(CONSTANTS.QUALITY.SHORT_WINDOW_SECONDS * window.sampleRate);
+                periodBpm = periodicRate({ ...window, values: window.values.subarray(-count) });
+                if (!periodBpm && count < window.values.length) {
+                    const slow = periodicRate(window);
+                    if (slow < 60) periodBpm = slow;
+                }
+            }
+            this.bpm = 0;
+            // Require consecutive agreeing windows before publishing a rate.
+            const consistent = Math.abs(this.candidate - periodBpm) <= periodBpm * CONSTANTS.QUALITY.RECHECK_TOLERANCE;
+            this.candidate = periodBpm;
+            this.confirmations = consistent && periodBpm ? this.confirmations + 1 : 0;
+            // A sudden rate change can outpace the smoothed detector. Give
+            // the new period more time to prove itself when they disagree.
+            const agrees = Math.abs(peak.bpm - periodBpm) <= periodBpm * 0.2;
+            const recentPeak = periodBpm && ms - BeatDetector.lastBeatTime < 120000 / periodBpm;
+            if (this.confirmations >= (agrees ? 2 : 5) && peak.bpm && recentPeak) {
+                const fft = Config.useFFT ? FFTAnalyzer.computeBPM(window) : 0;
+                // Only use an FFT estimate supported by the time domain.
+                const tolerance = periodBpm * CONSTANTS.QUALITY.RATE_TOLERANCE;
+                if (fft && Math.abs(fft - periodBpm) <= tolerance) this.bpm = fft;
+                else if (Math.abs(peak.bpm - periodBpm) <= tolerance) this.bpm = peak.bpm;
+                else this.bpm = periodBpm;
+            }
+            const acquiring = !window || periodBpm || ms - FFTAnalyzer.timestamps[0] < 4500;
+            this.reason = this.bpm ? 'tracking' : acquiring ? 'searching' : 'weak';
+        }
+        return { ...peak, bpm: this.bpm };
     }
 };
 
@@ -689,88 +1039,84 @@ const BeatDetector = {
 // RENDERER
 // ============================================================================
 const Renderer = {
-    drawSignal(canvas, ppgCtx, data, mode, end) {
-        if (!data || !data.length || end === 0) return;
-
-        const cy = canvas.height / 2;
-        const sy = canvas.height / 2.2;
-        const color = mode === 'simulate' ? '#a855f7' : (mode === 'review' ? '#f59e0b' : '#ef4444');
-        const pps = canvas.width / CONSTANTS.DISPLAY.WINDOW_SECONDS;
-        const latestTime = data[end - 1].time;
-        const windowStart = latestTime - CONSTANTS.DISPLAY.WINDOW_SECONDS;
-
-        ppgCtx.textAlign = "center";
-        ppgCtx.textBaseline = "bottom";
-        ppgCtx.font = "9px monospace";
-        // The signal stroke below sets lineWidth = 2; reset it here so the
-        // grid and threshold lines don't inherit it on subsequent frames.
-        ppgCtx.lineWidth = 1;
-
-        // Time marker grid lines (computed from time, not from data indices)
-        ppgCtx.strokeStyle = 'rgba(255,255,255,0.15)';
-        ppgCtx.fillStyle = 'rgba(255,255,255,0.3)';
-        for (let s = Math.ceil(windowStart); s <= Math.floor(latestTime); s++) {
-            if (s < 0) continue; // no gridlines/labels before the recording starts
-            const x = (s - windowStart) * pps;
-            ppgCtx.beginPath();
-            ppgCtx.moveTo(x, 0);
-            ppgCtx.lineTo(x, canvas.height);
-            ppgCtx.stroke();
-            ppgCtx.fillText(s + 's', x, canvas.height - 2);
+    drawSignal(canvas, ctx, data, mode, end) {
+        const scale = window.devicePixelRatio || 1;
+        const w = canvas.width / scale, h = canvas.height / scale;
+        ctx.setTransform(scale, 0, 0, scale, 0, 0);
+        ctx.fillStyle = '#0e111a';
+        ctx.fillRect(0, 0, w, h);
+        const color = mode === 'simulate' ? '#b9a3ff' : '#ff677a';
+        const span = AppState.windowSeconds;
+        const pps = w / span;
+        const latest = data?.[end - 1]?.time ?? 0;
+        const windowStart = Math.max(0, latest - span);
+        const cy = (h - 22) / 2;
+        const sy = cy * 1.45;
+        ctx.lineWidth = 1;
+        ctx.textAlign = 'center';
+        ctx.font = '11px system-ui';
+        ctx.strokeStyle = '#222735';
+        ctx.fillStyle = '#9ba4b9';
+        ctx.beginPath();
+        for (let i = 1; i < 6; i++) {
+            const y = cy * i / 3;
+            ctx.moveTo(0, y);
+            ctx.lineTo(w, y);
         }
+        const tick = pps > 38 ? 1 : pps > 18 ? 2 : 5;
+        for (let s = Math.ceil(windowStart / tick) * tick; s <= windowStart + span; s += tick) {
+            const x = (s - windowStart) * pps;
+            ctx.moveTo(x, 0);
+            ctx.lineTo(x, h - 20);
+            if (x >= 17 && x <= w - 17) ctx.fillText(s + 's', x, h - 7);
+        }
+        ctx.stroke();
+        if (!end) return;
 
-        const signalPath = [];
-        const thresholdPath = [];
-        const beatMarkers = [];
-
-        // Walk back from the newest visible sample instead of scanning from
-        // index 0, so scrubbing a long recording stays O(window) per frame
-        // rather than O(recording length).
         let start = end - 1;
         while (start > 0 && data[start - 1].time >= windowStart) start--;
+        const gradient = ctx.createLinearGradient(0, 0, 0, h - 20);
+        gradient.addColorStop(0, color + '55');
+        gradient.addColorStop(1, color + '00');
 
-        for (let i = start; i < end; i++) {
-            const d = data[i];
-            const x = (d.time - windowStart) * pps;
-            if (x < 0) continue;
-            const y = cy - d.val * sy;
-            signalPath.push({ x, y });
-            thresholdPath.push({ x, y: cy - d.threshold * sy });
-            if (d.beat) beatMarkers.push({ x, y });
+        // Draw separate segments so a gap never looks like a measured line.
+        const x = i => (data[i].time - windowStart) * pps;
+        const y = i => cy - data[i].val * sy;
+        ctx.lineJoin = 'round';
+        for (let i = start; i < end;) {
+            if (data[i].val === null) { i++; continue; }
+            let j = i + 1;
+            while (j < end && data[j].val !== null &&
+                data[j].time - data[j - 1].time <= CONSTANTS.SIGNAL.MAX_GAP_MS / 1000) j++;
+
+            ctx.beginPath();
+            ctx.moveTo(x(i), y(i));
+            for (let k = i + 1; k < j; k++) ctx.lineTo(x(k), y(k));
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            ctx.lineTo(x(j - 1), h - 20);
+            ctx.lineTo(x(i), h - 20);
+            ctx.fillStyle = gradient;
+            ctx.fill();
+
+            ctx.strokeStyle = color + '65';
+            ctx.lineWidth = 1;
+            ctx.setLineDash([4, 5]);
+            ctx.beginPath();
+            for (let k = i; k < j; k++) ctx.lineTo(x(k), cy - data[k].threshold * sy);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            ctx.fillStyle = '#fff4f8';
+            for (let k = i; k < j; k++) {
+                if (!data[k].beat) continue;
+                ctx.beginPath();
+                ctx.arc(x(k), y(k), 2.8, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            i = j;
         }
-
-        if (!signalPath.length) return;
-
-        ppgCtx.beginPath();
-        ppgCtx.strokeStyle = 'rgba(255,200,0,0.3)';
-        ppgCtx.setLineDash([4, 4]);
-        thresholdPath.forEach((p, i) => {
-            i === 0 ? ppgCtx.moveTo(p.x, p.y) : ppgCtx.lineTo(p.x, p.y);
-        });
-        ppgCtx.stroke();
-        ppgCtx.setLineDash([]);
-
-        ppgCtx.beginPath();
-        ppgCtx.strokeStyle = color;
-        ppgCtx.lineWidth = 2;
-        signalPath.forEach((p, i) => {
-            i === 0 ? ppgCtx.moveTo(p.x, p.y) : ppgCtx.lineTo(p.x, p.y);
-        });
-        ppgCtx.stroke();
-
-        const last = signalPath[signalPath.length - 1];
-        const first = signalPath[0];
-        ppgCtx.lineTo(last.x, canvas.height);
-        ppgCtx.lineTo(first.x, canvas.height);
-        ppgCtx.fillStyle = color + "20";
-        ppgCtx.fill();
-
-        ppgCtx.fillStyle = "#fff";
-        beatMarkers.forEach(p => {
-            ppgCtx.beginPath();
-            ppgCtx.arc(p.x, p.y, 3, 0, Math.PI * 2);
-            ppgCtx.fill();
-        });
     }
 };
 
@@ -817,7 +1163,8 @@ const Storage = {
         
         try {
             const records = JSON.parse(raw);
-            return records.filter(r => r.v === CONSTANTS.VERSION && Array.isArray(r.samples));
+            return records.filter(r => (r.v === 4 || r.v === CONSTANTS.VERSION) &&
+                Array.isArray(r.samples) && r.samples.length);
         } catch(e) {
             console.error('Failed to load records', e);
             return [];
@@ -865,48 +1212,93 @@ const Storage = {
     },
     
     getStorageSize() {
-        const records = this.loadAll();
-        return new Blob([JSON.stringify(records)]).size;
+        return new Blob([localStorage.getItem(CONSTANTS.STORAGE.KEY) || '']).size;
     }
 };
 
 // ============================================================================
 // UI HELPERS
 // ============================================================================
+const SIGNAL_HINTS = {
+    cover: 'Cover the rear camera with your fingertip',
+    dark: 'Too dark. Adjust your finger or the light.',
+    bright: 'Too much light',
+    motion: 'Movement detected. Hold still.',
+    adjusting: 'Adjusting to the light…',
+    searching: 'Finding your pulse…',
+    tracking: 'Steady signal',
+    weak: 'No clear pulse. Keep your finger still.',
+    stalled: 'Waiting for camera frames…'
+};
+
+function clock(seconds) {
+    const minutes = Math.floor(seconds / 60);
+    return String(minutes).padStart(2, '0') + ':' + String(Math.floor(seconds % 60)).padStart(2, '0');
+}
+
+function setText(el, value) {
+    if (el.textContent !== String(value)) el.textContent = value;
+}
+
+class SessionStats {
+    count = 0;
+    sum = 0;
+    min = Infinity;
+    max = 0;
+
+    add(bpm) {
+        if (!(bpm > 0)) return;
+        this.count++;
+        this.sum += bpm;
+        this.min = Math.min(this.min, bpm);
+        this.max = Math.max(this.max, bpm);
+    }
+
+    get average() { return this.count ? Math.round(this.sum / this.count) : 0; }
+}
+
 const UI = {
     switchTab(tab) {
-        document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-        document.querySelectorAll('.tab-content').forEach(c => c.classList.add('hidden'));
+        const settings = tab === 'settings';
+        DOM.tabSettings.setAttribute('aria-expanded', settings);
+        DOM.contentSettings.classList.toggle('hidden', !settings);
+        DOM.contentHistory.classList.toggle('hidden', settings);
+    },
 
-        if (tab === 'history') {
-            DOM.tabHistory.classList.add('active');
-            DOM.contentHistory.classList.remove('hidden');
-            renderRecordingsList();
-        } else if (tab === 'settings') {
-            DOM.tabSettings.classList.add('active');
-            DOM.contentSettings.classList.remove('hidden');
-        }
+    cameraError(message) {
+        DOM.cameraError.classList.toggle('hidden', !message);
+        setText(DOM.cameraError, message);
     },
-    
-    updateBPMDisplay(bpm, colorClass) {
-        DOM.bpmDisplay.innerText = bpm > 0 ? bpm : '--';
-        DOM.bpmDisplay.className = colorClass || '';
+
+    updateBPMDisplay(bpm) {
+        setText(DOM.bpmDisplay, bpm > 0 ? bpm : '--');
     },
-    
-    updateStorageInfo() {
-        const records = Storage.loadAll();
+
+    showStatus(label, state = '') {
+        setText(DOM.signalStatus, label);
+        DOM.signalStatus.className = 'signal ' + state;
+    },
+
+    showStats(stats) {
+        setText(DOM.minBpmDisplay, stats.count ? stats.min : '--');
+        setText(DOM.avgBpmDisplay, stats.average || '--');
+        setText(DOM.maxBpmDisplay, stats.max || '--');
+    },
+
+    updateStorageInfo(records) {
         const sizeMB = (Storage.getStorageSize() / 1024 / 1024).toFixed(2);
-        const percentage = (parseFloat(sizeMB) / CONSTANTS.STORAGE.MAX_STORAGE_MB) * 100;
-        
-        DOM.storageInfo.innerText = `${sizeMB}MB / ${CONSTANTS.STORAGE.MAX_STORAGE_MB}MB`;
+        const percentage = (Number(sizeMB) / CONSTANTS.STORAGE.MAX_STORAGE_MB) * 100;
+        DOM.storageInfo.innerText = `${sizeMB} / ~${CONSTANTS.STORAGE.MAX_STORAGE_MB} MB`;
         DOM.storageBar.style.width = Math.min(percentage, 100) + '%';
-        DOM.recordCount.innerText = `${records.length} Recording${records.length !== 1 ? 's' : ''}`;
-        
-        const barClass = percentage > 90 ? 'storage-bar critical' : 
-            (percentage > 70 ? 'storage-bar warning' : 'storage-bar');
-        DOM.storageBar.className = barClass;
+        DOM.storageBar.className = 'storage-bar' + (percentage > 90 ? ' critical' :
+            percentage > 70 ? ' warning' : '');
+        setText(DOM.recordCount, records.length || '');
+        DOM.exportJsonBtn.classList.toggle('hidden', !records.length);
+        DOM.deleteOldestBtn.disabled = !records.length;
+        const count = Math.min(records.length, CONSTANTS.STORAGE.DELETE_BATCH_SIZE);
+        setText(DOM.deleteOldestLabel, count ? 'Delete oldest ' + count : 'Delete oldest');
     },
-    
+
     updateCameraStats(track) {
         const stats = Camera.getStats(track);
         DOM.statRes.innerText = stats.resolution;
@@ -914,16 +1306,41 @@ const UI = {
         DOM.statExp.innerText = stats.exposure;
         DOM.statIso.innerText = stats.iso;
     },
-    
+
     updateButtonsForMode(mode) {
-        DOM.simulateBtn.innerText = mode === 'simulate' ? 'Stop' : 'Simulate';
-        // Only offer Save for an un-saved real capture that is long enough to
-        // be saveable; once saved (or for a capture the save path would refuse)
-        // the button hides so a tap can't persist a duplicate or dead-end.
-        const canSave = mode === 'idle' && AppState.recording.length > 0 &&
-            !AppState.savedCurrent &&
+        const summary = mode === 'idle' && AppState.recording.length > 0 &&
             AppState.totalTime >= CONSTANTS.STORAGE.MIN_SAVE_SECONDS;
-        DOM.saveBtn.classList.toggle('hidden', !canSave);
+        const welcome = mode === 'idle' && !summary;
+        const demo = mode === 'simulate';
+        const review = mode === 'review';
+        const capture = mode === 'camera' || demo;
+        const starting = mode === 'camera' && !Camera.ready;
+
+        DOM.meter.classList.toggle('hidden', welcome);
+        DOM.instructionOverlay.classList.toggle('hidden', !welcome);
+        DOM.simControls.classList.toggle('hidden', !demo);
+        DOM.previewCanvas.classList.toggle('hidden', !Camera.ready || !Config.showPreview);
+        DOM.reviewControls.classList.toggle('active', review);
+        DOM.captureControls.classList.toggle('hidden', review);
+        DOM.saveBtn.classList.toggle('hidden', !summary || AppState.savedCurrent);
+        DOM.measureBtn.disabled = starting;
+        DOM.simulateBtn.disabled = mode === 'camera';
+        DOM.measureIcon.setAttribute('href', capture ? '#stop' : '#camera');
+        setText(DOM.measureLabel, starting ? 'Starting camera…' : capture ?
+            (demo ? 'Stop demo' : 'Stop measuring') : summary ? 'Measure again' : 'Start measuring');
+        setText(DOM.demoLabel, demo ? 'Exit demo' : 'Try demo');
+        setText(DOM.modeBadge, demo ? 'Demo' : review ? 'Recording' :
+            summary ? 'Session average' : 'Measuring');
+        DOM.modeBadge.className = mode;
+
+        if (summary) {
+            setText(DOM.timerDisplay, clock(AppState.totalTime));
+            this.updateBPMDisplay(AppState.stats.average);
+            this.showStats(AppState.stats);
+            const outcome = AppState.savedCurrent ? 'Saved to history' : 'Measurement complete';
+            this.showStatus(AppState.stats.count ? outcome : outcome + ' · No stable reading');
+        }
+        if (!welcome) resizeCanvas();
     }
 };
 
@@ -950,76 +1367,49 @@ function setMode(newMode) {
 
 async function applyMode(newMode) {
     const oldMode = AppState.mode;
-
-    // Auto-save whenever we LEAVE camera mode — explicit stop, tab-switch, or
-    // tapping a saved recording — so a live recording is never lost. Keyed on
-    // the mode being left (not the destination) and only on real captures, so
-    // simulation data is never persisted.
-    if (oldMode === 'camera' && Config.autoSave && AppState.recording.length > 0) {
-        await saveRecording();
-    }
-    // Discard simulation data on any change out of simulate mode so it can
-    // never reach the save path.
-    if (oldMode === 'simulate') {
-        AppState.clearHistory();
-    }
-
     if (oldMode === 'camera') {
+        // Stop sampling before taking a snapshot, even if saving is slow.
         Camera.stop();
         await WakeLock.release();
+        // Even when BPM is uncertain, the waveform may be worth reviewing.
+        // Do not evict history for a session with no usable frames at all.
+        if (Config.autoSave && AppState.recording.some(point => point.val !== null)) {
+            await saveRecording();
+        }
     }
-
+    if (oldMode === 'simulate') AppState.clearHistory();
     AppState.mode = newMode;
-
-    // Mode-owned overlays are cleared on every transition — not just into
-    // idle — so review controls or camera warnings can't leak into another
-    // mode (e.g. review -> simulate, camera -> review). Whatever the new mode
-    // needs is re-raised below (Camera.start re-shows the torch warning).
-    DOM.reviewControls.classList.remove('active');
+    AppState.reviewData = null;
+    AppState.reviewId = null;
     DOM.saturationWarning.classList.add('hidden');
     DOM.torchWarning.classList.add('hidden');
+    if (newMode !== 'idle') UI.cameraError('');
 
-    if (newMode === 'idle') {
-        DOM.instructionOverlay.classList.remove('hidden');
-        DOM.modeBadge.classList.add('hidden');
+    if (newMode === 'camera' || newMode === 'simulate') {
         UI.updateBPMDisplay(0);
-
-    } else if (newMode === 'camera') {
-        const started = await Camera.start();
-        if (!started) {
-            AppState.mode = 'idle';
-            return;
+        UI.showStats(new SessionStats());
+        UI.showStatus(newMode === 'camera' ? 'Starting camera…' : 'Simulated pulse');
+        setText(DOM.timerDisplay, '00:00');
+        if (newMode === 'camera') {
+            UI.updateButtonsForMode(newMode);
+            const track = await Camera.start();
+            if (!track) {
+                AppState.mode = 'idle';
+                UI.updateButtonsForMode('idle');
+                return;
+            }
+            UI.updateCameraStats(track);
+            await WakeLock.acquire();
         }
-        await WakeLock.acquire();
         AppState.clearHistory();
         SignalProcessor.reset();
-        BeatDetector.reset();
-        BandpassFilter.reset();
-        FFTAnalyzer.reset();
-        DOM.instructionOverlay.classList.add('hidden');
-        DOM.modeBadge.classList.remove('hidden');
-        DOM.modeBadge.innerText = 'CAMERA';
-        
-        const track = Camera.stream.getVideoTracks()[0];
-        UI.updateCameraStats(track);
-        
-    } else if (newMode === 'simulate') {
-        AppState.clearHistory();
-        SignalProcessor.reset();
-        BeatDetector.reset();
-        BandpassFilter.reset();
-        FFTAnalyzer.reset();
-        DOM.instructionOverlay.classList.add('hidden');
-        DOM.modeBadge.classList.remove('hidden');
-        DOM.modeBadge.innerText = 'SIMULATE';
-        
-    } else if (newMode === 'review') {
-        DOM.instructionOverlay.classList.add('hidden');
-        DOM.reviewControls.classList.add('active');
-        DOM.modeBadge.classList.remove('hidden');
-        DOM.modeBadge.innerText = 'REVIEW';
+        PulseTracker.reset();
+        if (newMode === 'camera') {
+            Camera.beginSampling();
+            UI.showStatus('Cover the rear camera and flash');
+        }
     }
-    
+
     UI.updateButtonsForMode(newMode);
 }
 
@@ -1034,7 +1424,8 @@ let savePending = false;
 // `manual` distinguishes a user-initiated save (Save button) from the silent
 // auto-save path: manual saves always get feedback, auto-saves stay quiet.
 async function saveRecording(manual = false) {
-    if (savePending || AppState.savedCurrent || AppState.recording.length === 0) return;
+    if (AppState.mode === 'simulate' || savePending || AppState.savedCurrent ||
+        AppState.recording.length === 0) return;
 
     if (AppState.totalTime < CONSTANTS.STORAGE.MIN_SAVE_SECONDS) {
         if (manual) alert("Too short to save (minimum 1 second)");
@@ -1044,19 +1435,22 @@ async function saveRecording(manual = false) {
     // Snapshot the record synchronously, before any await: a mode change
     // during the quota check can clearHistory() and would otherwise be read
     // back as an empty capture.
-    // avgBpm is a true mean of the per-frame BPM across the whole capture (the
-    // history list labels it "Avg BPM"), not just the final smoothed reading.
-    const bpms = AppState.recording.map(h => h.bpm).filter(b => b > 0);
-    const avgBpm = bpms.length
-        ? Math.round(bpms.reduce((a, b) => a + b, 0) / bpms.length) : 0;
-
+    const capture = AppState.recording;
     const recording = {
         id: Date.now(),
         v: CONSTANTS.VERSION,
         timestamp: new Date().toISOString(),
         duration: AppState.totalTime,
-        avgBpm,
-        samples: AppState.recording.map(h => ({ t: h.time, v: h.val }))
+        avgBpm: AppState.stats.average,
+        // Keep the waveform and exact displayed values even if the detector
+        // or averaging settings change later. null is a missing camera signal.
+        samples: capture.map(h => ({
+            t: +h.time.toFixed(6),
+            v: h.val === null ? null : +h.val.toFixed(6),
+            bpm: h.bpm,
+            threshold: +h.threshold.toFixed(3),
+            beat: h.beat || undefined
+        }))
     };
 
     savePending = true;
@@ -1064,13 +1458,11 @@ async function saveRecording(manual = false) {
         if (!(await Storage.checkQuota())) return;
 
         if (!(await Storage.save(recording))) return;
-        AppState.savedCurrent = true;
-        UI.updateButtonsForMode(AppState.mode);
-        renderRecordingsList();
-
-        if (manual) {
-            alert(`Saved! BPM: ${recording.avgBpm || 'N/A'}, Duration: ${recording.duration.toFixed(1)}s`);
+        if (capture === AppState.recording) {
+            AppState.savedCurrent = recording.id;
+            if (manual) UI.updateButtonsForMode(AppState.mode);
         }
+        renderRecordingsList();
     } finally {
         savePending = false;
     }
@@ -1103,17 +1495,17 @@ function exportAllData() {
 
 function saveSettings() {
     Config.showPreview = DOM.settingPreview.checked;
-    Config.autoStopSeconds = parseInt(DOM.settingAutoStop.value) || 0;
+    Config.autoStopSeconds = Math.max(0, Math.min(300, parseInt(DOM.settingAutoStop.value) || 0));
     // Clamp to >= 2: a window of 1 keeps only a single beat, so no inter-beat
     // interval is ever formed and the BPM readout sticks at 0.
     const win = parseInt(DOM.settingBpmWindow.value);
     Config.bpmCalculationWindow = Number.isFinite(win)
         ? Math.max(2, Math.min(50, win)) : CONSTANTS.BPM.DEFAULT_WINDOW;
-    Config.maxRecords = parseInt(DOM.settingMaxRecords.value) || 0;
+    Config.maxRecords = Math.max(0, Math.min(1000, parseInt(DOM.settingMaxRecords.value) || 0));
     Config.autoSave = DOM.settingAutoSave.checked;
 
     Config.save();
-    DOM.previewCanvas.classList.toggle('hidden', !Config.showPreview);
+    DOM.previewCanvas.classList.toggle('hidden', !Camera.ready || !Config.showPreview);
     // Intentionally no BeatDetector.reset() here: it ran on every keystroke
     // (oninput) and blanked the live BPM mid-recording. A BPM-window change is
     // absorbed by BeatDetector.process() on its own; no other setting needs it.
@@ -1124,10 +1516,10 @@ function loadSettings() {
     DOM.settingPreview.checked = Config.showPreview;
     DOM.settingAutoStop.value = Config.autoStopSeconds;
     DOM.settingAutoSave.checked = Config.autoSave;
-    if (DOM.settingUseFFT) DOM.settingUseFFT.checked = Config.useFFT;
+    DOM.settingUseFFT.checked = Config.useFFT;
     DOM.settingBpmWindow.value = Config.bpmCalculationWindow;
     DOM.settingMaxRecords.value = Config.maxRecords;
-    DOM.previewCanvas.classList.toggle('hidden', !Config.showPreview);
+    DOM.previewCanvas.classList.toggle('hidden', !Camera.ready || !Config.showPreview);
 }
 
 // ============================================================================
@@ -1135,194 +1527,139 @@ function loadSettings() {
 // ============================================================================
 function renderRecordingsList() {
     const records = Storage.loadAll();
-    UI.updateStorageInfo();
-    DOM.savedList.innerHTML = '';
-    
-    if (!records.length) {
-        DOM.emptyState.classList.remove('hidden');
-        return;
+    UI.updateStorageInfo(records);
+    // A deleted recording should also disappear from summary and review.
+    if (AppState.savedCurrent && !records.some(r => r.id === AppState.savedCurrent)) {
+        AppState.clearHistory();
+        if (AppState.mode === 'idle') UI.updateButtonsForMode('idle');
     }
-    
-    DOM.emptyState.classList.add('hidden');
-    
+    if (AppState.reviewId && !records.some(r => r.id === AppState.reviewId)) setMode('idle');
+    DOM.savedList.innerHTML = '';
+    DOM.emptyState.classList.toggle('hidden', records.length > 0);
     records.forEach(r => {
         const d = new Date(r.timestamp);
+        const date = d.toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' });
+        const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
         const div = document.createElement('div');
         div.className = 'recording-item';
-        
-        div.innerHTML = `
-            <div>
-                <div style="font-weight: bold; color: #38bdf8; font-size: 12px;">
-                    ${d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})}
-                </div>
-                <div style="font-size: 10px; color: #64748b;">
-                    ${d.toLocaleDateString()} • ${r.duration.toFixed(1)}s
-                </div>
-            </div>
-            <div style="display: flex; align-items: center; gap: 12px;">
-                <div style="text-align: right;">
-                    <div style="font-size: 9px; color: #64748b; text-transform: uppercase;">Avg BPM</div>
-                    <div style="font-weight: bold; color: #e2e8f0; font-size: 14px;">${r.avgBpm}</div>
-                </div>
-                <button class="delete-btn del" data-id="${r.id}">✕</button>
-            </div>
-        `;
-        
-        div.onclick = (e) => {
-            if (e.target.classList.contains('del')) {
-                if (confirm('Delete this recording?')) {
-                    Storage.delete(r.id);
-                    renderRecordingsList();
-                }
-            } else {
-                openReview(r);
+        const open = document.createElement('button');
+        open.className = 'open';
+        const avg = Number(r.avgBpm) > 0 ? Math.round(r.avgBpm) + ' bpm' : 'No reading';
+        open.innerHTML = `
+            <span>${date}<small>${time} · ${clock(r.duration)}</small></span>
+            <span class="average">${avg}<small>Average</small></span>`;
+        open.onclick = async () => {
+            await openReview(r);
+            DOM.meter.scrollIntoView({ block: 'nearest' });
+            DOM.historySlider.focus({ preventScroll: true });
+        };
+        const remove = document.createElement('button');
+        remove.className = 'icon-button delete-btn';
+        remove.setAttribute('aria-label', `Delete recording from ${date} at ${time}`);
+        remove.innerHTML = '<svg aria-hidden="true"><use href="#trash"/></svg>';
+        remove.onclick = () => {
+            if (confirm('Delete this recording?')) {
+                Storage.delete(r.id);
+                renderRecordingsList();
             }
         };
-        
+        div.appendChild(open);
+        div.appendChild(remove);
         DOM.savedList.appendChild(div);
     });
 }
 
 async function openReview(recording) {
-    // Await the transition so an in-flight camera auto-save reads the live
-    // BeatDetector.bpm before the replay below resets the detector.
     await setMode('review');
+    if (AppState.mode !== 'review') return;
 
-    // Replay the stored signal through the exact same pipeline as live mode
-    // so that beat markers and BPM values are identical to what was shown live.
-    BeatDetector.reset();
-    BandpassFilter.reset();
-    FFTAnalyzer.reset();
-
-    const reviewData = [];
-    let lastBpm = 0;
-
-    for (let i = 0; i < recording.samples.length; i++) {
-        const sample = recording.samples[i];
-        const prevSample = recording.samples[i - 1];
-        // Convert recorded seconds to ms for the refractory-period arithmetic
-        // that BeatDetector.process() performs — identical to the live rAF path.
-        const timestampMs = sample.t * 1000;
-
-        let processedSignal = sample.v;
-        let fftBpm = 0;
-        if (Config.useFFT) {
-            const dt = prevSample ? (sample.t - prevSample.t) : (1 / 30);
-            processedSignal = BandpassFilter.process(sample.v, dt);
-            FFTAnalyzer.addSample(processedSignal, timestampMs);
-            fftBpm = FFTAnalyzer.computeBPM();
+    // V5 stores the actual displayed readings, including gaps. For V4,
+    // which only stored the signal, replay it through today's estimator.
+    const data = [];
+    const stats = new SessionStats();
+    PulseTracker.reset();
+    for (const sample of recording.samples) {
+        let { bpm, threshold, beat } = sample;
+        if (recording.v === 4 || bpm === undefined) {
+            const result = PulseTracker.process(sample.v, sample.t);
+            bpm = result.bpm;
+            threshold = result.threshold;
+            if (result.isBeat && data.length) data.at(-1).beat = true;
         }
-
-        const result = BeatDetector.process(processedSignal, timestampMs, Config.bpmCalculationWindow);
-
-        // Mirror the live displayBpm so review matches what was shown live,
-        // including FFT mode (otherwise review showed the threshold BPM).
-        // The last known reading is carried forward so the scrubber can label
-        // any position without re-scanning the recording every frame.
-        const displayBpm = fftBpm > 0 ? fftBpm : result.bpm;
-        if (displayBpm > 0) lastBpm = displayBpm;
-
-        reviewData.push({
-            time: sample.t,
-            val: sample.v,
-            threshold: result.threshold,
-            beat: false,
-            bpm: lastBpm
-        });
-
-        // Same retroactive peak-marking as live mode: the beat fires on the
-        // declining sample, so mark the previous entry (the actual peak).
-        if (result.isBeat && reviewData.length > 1) {
-            reviewData[reviewData.length - 2].beat = true;
-        }
+        stats.add(bpm);
+        data.push({ time: sample.t, val: sample.v, threshold, beat, bpm });
     }
+    AppState.reviewId = recording.id;
+    AppState.reviewData = data;
+    DOM.historySlider.min = 1;
+    DOM.historySlider.max = data.length;
+    DOM.historySlider.value = data.length;
+    AppState.reviewOffset = data.length;
+    UI.showStats(stats);
+    setText(DOM.timerDisplay, clock(recording.duration));
+    showReviewPosition();
+}
 
-    AppState.reviewData = reviewData;
-
-    DOM.historySlider.min = 0;
-    DOM.historySlider.max = recording.samples.length;
-    DOM.historySlider.value = recording.samples.length;
-    AppState.reviewOffset = recording.samples.length;
-
-    // Display the BPM that was live at the end of the recording.
-    UI.updateBPMDisplay(lastBpm > 0 ? lastBpm : recording.avgBpm);
+function showReviewPosition() {
+    const data = AppState.reviewData;
+    const point = data?.[AppState.reviewOffset - 1];
+    if (!point) return;
+    setText(DOM.reviewTimeDisplay, point.time.toFixed(1) + ' / ' + data.at(-1).time.toFixed(1) + ' s');
+    UI.updateBPMDisplay(point.bpm);
+    UI.showStatus(point.bpm ? 'At selected time' : 'No reading at this point');
+    drawChart();
 }
 
 // ============================================================================
-// ANIMATION LOOP
+// CAPTURE AND DISPLAY
 // ============================================================================
+function recordSample(signal, seconds, reason) {
+    if (!Number.isFinite(seconds) || (AppState.recording.length && seconds <= AppState.totalTime)) return;
+    if (!Number.isFinite(signal)) signal = null;
+    AppState.totalTime = seconds;
+    const result = PulseTracker.process(signal, seconds);
+    if (result.isBeat && AppState.history.length) AppState.history.at(-1).beat = true;
+    AppState.addHistoryPoint(seconds, signal, result.threshold, false, result.bpm);
+    UI.updateBPMDisplay(result.bpm);
+    UI.showStats(AppState.stats);
+    if (AppState.mode === 'camera') {
+        const status = reason || PulseTracker.reason;
+        if (AppState.status !== status) {
+            AppState.status = status;
+            UI.showStatus(SIGNAL_HINTS[status], status === 'tracking' ? 'tracking' :
+                ['adjusting', 'searching'].includes(status) ? '' : 'issue');
+            DOM.saturationWarning.classList.toggle('hidden', status !== 'bright');
+        }
+    }
+    setText(DOM.timerDisplay, clock(seconds));
+    drawChart();
+}
+
+function drawChart() {
+    const review = AppState.mode === 'review';
+    const starting = AppState.mode === 'camera' && !Camera.ready;
+    const data = review ? AppState.reviewData : starting ? [] : AppState.history;
+    const end = review ? AppState.reviewOffset : data.length;
+    Renderer.drawSignal(DOM.ppgCanvas, ppgCtx, data, AppState.mode, data ? end : 0);
+}
+
 async function loop(timestamp) {
     const generation = loopGeneration;
-    if (!AppState.lastTime) AppState.lastTime = timestamp;
-
-    // Clamp dt so a long rAF gap (tab switch, GC pause) cannot inject a huge
-    // time step into the recorded history or the simulation.
-    const dt = Math.min((timestamp - AppState.lastTime) / 1000, 0.1);
-    AppState.lastTime = timestamp;
-
-    if (AppState.mode === 'camera' || AppState.mode === 'simulate') {
-        AppState.totalTime += dt;
-        
-        if (Config.autoStopSeconds > 0 && AppState.totalTime >= Config.autoStopSeconds) {
-            await setMode('idle');
-        } else {
-            let signal, isSaturated;
-            
-            if (AppState.mode === 'camera') {
-                const result = SignalProcessor.processFrame(DOM.video, previewCtx);
-                signal = result.signal;
-                isSaturated = result.isSaturated;
-                DOM.saturationWarning.classList.toggle('hidden', !isSaturated);
-            } else {
-                signal = SignalProcessor.generateSimulation(dt, AppState.simBpm);
-            }
-            
-            let processedSignal = signal;
-            if (Config.useFFT) {
-                processedSignal = BandpassFilter.process(signal, dt);
-                FFTAnalyzer.addSample(processedSignal, timestamp);
-            }
-
-            const result = BeatDetector.process(processedSignal, timestamp, Config.bpmCalculationWindow);
-
-            const fftBpm = Config.useFFT ? FFTAnalyzer.computeBPM() : 0;
-            const displayBpm = fftBpm > 0 ? fftBpm : result.bpm;
-            if (displayBpm > 0) {
-                UI.updateBPMDisplay(displayBpm);
-            }
-
-            // Beat fires one sample after the peak (on the declining edge).
-            // Retroactively mark the previous history entry so the dot sits on the peak.
-            if (result.isBeat && AppState.history.length > 0) {
-                AppState.history[AppState.history.length - 1].beat = true;
-            }
-            AppState.addHistoryPoint(AppState.totalTime, signal, result.threshold, false, displayBpm);
-        }
+    if (AppState.mode === 'simulate') {
+        const dt = AppState.lastTime === null ? 0 :
+            Math.min((timestamp - AppState.lastTime) / 1000, 0.1);
+        AppState.lastTime = timestamp;
+        recordSample(SignalProcessor.generateSimulation(dt, AppState.simBpm), AppState.totalTime + dt);
+    } else if (Camera.ready) {
+        Camera.tick(timestamp);
     }
-    
-    const data = AppState.mode === 'review' ? AppState.reviewData : AppState.history;
-    if (data && data.length > 0) {
-        const end = AppState.mode === 'review' ? AppState.reviewOffset : data.length;
 
-        ppgCtx.fillStyle = '#0f172a';
-        ppgCtx.fillRect(0, 0, DOM.ppgCanvas.width, DOM.ppgCanvas.height);
-        Renderer.drawSignal(DOM.ppgCanvas, ppgCtx, data, AppState.mode, end);
-        
-        if (AppState.mode === 'review' && end > 0 && data[end - 1]) {
-            const currentTime = data[end - 1].time;
-            const totalTime = data[data.length - 1].time;
-            DOM.reviewTimeDisplay.innerText = `-${(totalTime - currentTime).toFixed(1)}s`;
-
-            // Read the running BPM stored at the current slider position.
-            // These values were computed by the exact same BeatDetector.process()
-            // algorithm used during live recording (with the last known reading
-            // carried forward by openReview), so review and live are identical.
-            if (data[end - 1].bpm > 0) {
-                UI.updateBPMDisplay(data[end - 1].bpm);
-            }
-        }
+    const elapsed = Camera.ready ? Camera.elapsed(timestamp) : AppState.totalTime;
+    if ((Camera.ready || AppState.mode === 'simulate') &&
+        Config.autoStopSeconds > 0 && elapsed >= Config.autoStopSeconds) {
+        await setMode('idle');
     }
-    
+
     if (generation === loopGeneration) {
         animationFrameId = requestAnimationFrame(loop);
     }
@@ -1331,10 +1668,35 @@ async function loop(timestamp) {
 // ============================================================================
 // EVENT LISTENERS
 // ============================================================================
-DOM.tabHistory.onclick = () => UI.switchTab('history');
-DOM.tabSettings.onclick = () => UI.switchTab('settings');
+DOM.tabHistory.onclick = () => {
+    UI.switchTab('history');
+    DOM.tabSettings.focus();
+};
+DOM.tabSettings.onclick = () => {
+    const open = DOM.contentSettings.classList.contains('hidden');
+    UI.switchTab(open ? 'settings' : 'history');
+    if (open) {
+        DOM.contentSettings.scrollIntoView({ block: 'nearest' });
+        DOM.tabHistory.focus({ preventScroll: true });
+    }
+};
 
-DOM.historySlider.oninput = e => AppState.reviewOffset = parseInt(e.target.value);
+DOM.measureBtn.onclick = handleCanvasTap;
+DOM.windowSelect.onchange = () => {
+    AppState.windowSeconds = Number(DOM.windowSelect.value);
+    drawChart();
+};
+DOM.expandBtn.onclick = () => {
+    const expanded = DOM.canvasContainer.classList.toggle('expanded');
+    DOM.expandBtn.setAttribute('aria-pressed', expanded);
+    DOM.expandBtn.setAttribute('aria-label', expanded ? 'Shrink waveform' : 'Expand waveform');
+    DOM.expandIcon.setAttribute('href', expanded ? '#shrink' : '#expand');
+    resizeCanvas();
+};
+DOM.historySlider.oninput = e => {
+    AppState.reviewOffset = Number(e.target.value);
+    showReviewPosition();
+};
 DOM.bpmSlider.oninput = e => {
     AppState.simBpm = parseInt(e.target.value);
     DOM.targetBpmValue.innerText = AppState.simBpm;
@@ -1360,21 +1722,19 @@ DOM.deleteOldestBtn.onclick = () => {
 DOM.settingPreview.onchange = saveSettings;
 DOM.settingAutoStop.oninput = saveSettings;
 DOM.settingAutoSave.onchange = saveSettings;
-// Separate from saveSettings because toggling FFT must also flush filter
-// state immediately so stale samples don't bleed into the new mode.
-if (DOM.settingUseFFT) {
-    DOM.settingUseFFT.onchange = () => {
-        Config.useFFT = DOM.settingUseFFT.checked;
-        Config.save();
-        BandpassFilter.reset();
-        FFTAnalyzer.reset();
-    };
-}
+DOM.settingUseFFT.onchange = () => {
+    Config.useFFT = DOM.settingUseFFT.checked;
+    Config.save();
+};
 DOM.settingBpmWindow.oninput = saveSettings;
 DOM.settingMaxRecords.oninput = saveSettings;
+for (const field of [DOM.settingAutoStop, DOM.settingBpmWindow, DOM.settingMaxRecords]) {
+    field.onchange = loadSettings; // Show the bounded value after editing.
+}
 
 document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
+        AppState.lastTime = null;
         loopGeneration++;
         cancelAnimationFrame(animationFrameId);
         animationFrameId = null;
@@ -1403,47 +1763,36 @@ window.onpagehide = () => {
 // CANVAS RESIZE
 // ============================================================================
 function resizeCanvas() {
-    const container = DOM.ppgCanvas.parentElement;
-    DOM.ppgCanvas.width = container.clientWidth;
-    DOM.ppgCanvas.height = container.clientHeight;
+    const scale = window.devicePixelRatio || 1;
+    const width = DOM.canvasContainer.clientWidth;
+    const height = DOM.canvasContainer.clientHeight;
+    if (!width || !height) return;
+    DOM.ppgCanvas.width = Math.round(width * scale);
+    DOM.ppgCanvas.height = Math.round(height * scale);
+    drawChart();
 }
 
 window.addEventListener('resize', resizeCanvas);
-resizeCanvas();
-
-// ============================================================================
-// CANVAS TAP TO RECORD
-// ============================================================================
-function handleCanvasTap() {
-    if (AppState.mode === 'idle') {
-        setMode('camera');
-    } else {
-        // camera, simulate and review all stop back to idle
-        setMode('idle');
-    }
+if ('ResizeObserver' in window) {
+    new ResizeObserver(resizeCanvas).observe(DOM.canvasContainer);
 }
 
-// Interactive children of the canvas area (buttons, the review scrubber, the
-// install banner) must not double as a canvas tap — e.g. scrubbing the review
-// timeline or dismissing the install banner must not toggle recording.
-const CANVAS_TAP_IGNORE = 'button, input, #reviewControls, #installBanner';
-
-document.getElementById('canvasContainer').addEventListener('touchstart', e => {
-    if (e.target.closest(CANVAS_TAP_IGNORE)) return;
-    e.preventDefault();
-    handleCanvasTap();
-}, { passive: false });
-
-document.getElementById('canvasContainer').addEventListener('click', e => {
-    if (e.target.closest(CANVAS_TAP_IGNORE)) return;
-    handleCanvasTap();
-});
+// A click works with touch and mouse. Using touchstart also stopped
+// measurements when the user just wanted to scroll past the chart.
+function handleCanvasTap() {
+    if (!DOM.measureBtn.disabled) return setMode(AppState.mode === 'idle' ? 'camera' : 'idle');
+}
+DOM.canvasContainer.addEventListener('click', handleCanvasTap);
+DOM.instructionOverlay.addEventListener('click', handleCanvasTap);
 
 // ============================================================================
 // INITIALIZATION
 // ============================================================================
+AppState.clearHistory();
+PulseTracker.reset();
 loadSettings();
 renderRecordingsList();
+UI.updateButtonsForMode('idle');
 UI.switchTab('history');
 loop(performance.now());
 

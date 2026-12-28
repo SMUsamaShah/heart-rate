@@ -4,7 +4,7 @@
 
 A standalone, offline-capable Progressive Web App (PWA) for real-time heart rate monitoring using the smartphone camera. It uses **photoplethysmography (PPG)** — extracting the green channel from camera frames to detect blood volume pulse variations.
 
-**Live demo:** https://raw.githack.com/SMUsamaShah/heart-rate/claude/offline-pwa-setup-oFAtx/index.html
+**Live demo:** https://xosh.org/heart-rate/
 
 ---
 
@@ -12,13 +12,15 @@ A standalone, offline-capable Progressive Web App (PWA) for real-time heart rate
 
 ```
 heart-rate/
-├── index.html      # Single-page app: HTML structure + all embedded CSS
+├── index.html      # Single-page app structure
+├── style.css       # Responsive layout and controls
 ├── script.js       # All application logic (modules listed below)
 ├── sw.js           # Service worker (offline caching, cache-first strategy)
 ├── manifest.json   # PWA manifest (app name, icon, display mode)
 ├── icon.svg        # SVG app icon (heart + ECG waveform)
 ├── test/
 │   ├── harness.js    # Loads script.js unmodified into a Node vm sandbox (DOM stubs, seeded RNG)
+│   ├── camera-tests.js # Synthetic camera, display, storage and cache checks
 │   └── run-tests.js  # Headless regression suite for beat detection + simulation
 └── README.md       # Brief project description
 ```
@@ -29,7 +31,7 @@ heart-rate/
 
 ## Architecture
 
-All logic lives in `script.js`, organized into 8 modules using object/closure patterns with a shared `AppState` object.
+All logic lives in `script.js`, organized into modules using object/closure patterns with a shared `AppState` object.
 
 ### Module Overview
 
@@ -40,9 +42,10 @@ All logic lives in `script.js`, organized into 8 modules using object/closure pa
 | `Camera` | getUserMedia, torch/flashlight, rear camera, stream cleanup |
 | `WakeLock` | Screen wake lock acquisition/release |
 | `SignalProcessor` | PPG signal extraction, adaptive normalization, demo-mode simulation |
-| `BandpassFilter` | First-order high-pass + low-pass (used when FFT mode is enabled) |
+| `BandpassFilter` | First-order high-pass + low-pass for periodicity and spectrum |
 | `FFTAnalyzer` / `fftMagnitude` | Frequency-domain BPM estimate (optional, Settings toggle) |
-| `BeatDetector` | Real-time beat detection and BPM calculation (also replayed for review mode) |
+| `BeatDetector` | Individual peaks and smoothed inter-beat rate |
+| `PulseTracker` | Signal quality, candidate agreement and displayed rate |
 | `Renderer` | Canvas waveform drawing, beat markers, threshold line, time markers |
 | `Storage` | localStorage CRUD, quota management, export |
 | `UI` + Event Handlers | Tab switching, mode management, animation loop |
@@ -50,9 +53,9 @@ All logic lives in `script.js`, organized into 8 modules using object/closure pa
 ### Application Modes
 
 ```
-idle  →  camera  (tap canvas, real camera)
-idle  →  simulate  (Settings: Simulate button)
-camera/simulate  →  idle  (tap canvas again, or auto-stop)
+idle  →  camera  (Start measuring, real camera)
+idle  →  simulate  (Try demo button)
+camera/simulate  →  idle  (Stop, tap canvas, or auto-stop)
 idle  →  review  (tap a history entry)
 review  →  idle  (tap canvas or Done)
 ```
@@ -65,9 +68,11 @@ Mode transitions are managed by `AppState.mode` via `setMode()`; review mode is 
 
 ### PPG Signal Processing (`SignalProcessor`)
 
-1. **Frame capture:** Camera frame → 30×30 pixel downsample → average green channel intensity
-2. **Saturation detection:** Flags overexposed frames (intensity > 250)
-3. **Normalization:** Adaptive gain control over a 120-frame sliding window; exponential smoothing (factor: gain smoothing constant); output clamped to `[-0.6, 0.6]`
+1. Use `requestVideoFrameCallback` with media timestamps where available. Fall back to polling decoded frame counts or video time.
+2. Downsample each new frame to 30×30 and average the green channel. Check colour, darkness, clipping and large brightness steps before normalisation.
+3. Reacquire the baseline after loss of contact or a frame gap over 400 ms. Warm up for 0.65 seconds. Subtract a time-based moving baseline and apply adaptive gain.
+4. Resample up to five seconds of bandpassed data on a uniform grid. Check autocorrelation, energy at the candidate frequency, recent cycles and consecutive agreement. A shorter 2.8-second window tracks rapid changes. A longer window supports slower rates.
+5. Use the smoothed inter-beat rate or optional FFT estimate when close to the periodic rate. Clear the display on inadequate signal. These are engineering heuristics tested on synthetic signals.
 
 ### Beat Detection (`BeatDetector`)
 
@@ -75,7 +80,7 @@ Mode transitions are managed by `AppState.mode` via `setMode()`; review mode is 
 - **Dynamic threshold** = 45% of running max (minimum baseline enforced)
 - **Refractory period** = 200–1000ms, adapting to `REFRACTORY_FACTOR` (0.45) × current beat interval. **The factor must stay < 0.5**: at ≥ 0.5, a sudden heart-rate rise (e.g. 75 → 200 BPM) makes every other beat land inside the refractory window and the detector locks permanently onto half the real rate. This is covered by a regression test.
 - **BPM** = trimmed mean (drop top/bottom quarter) of the last N inter-beat intervals (default window: 8 beats), smoothed with factor 0.7. The trimming makes a missed beat (2× interval) or stray double-detection (0.5× interval) unable to drag the displayed BPM.
-- Review mode replays saved samples through the same `BeatDetector.process()` used live, so review and live output are identical.
+- Review uses the displayed BPM and peak flags saved in version 5. Version 4 waveforms are replayed through `PulseTracker`.
 
 ### Simulation (`generateSimulation(dt, targetBpm)`)
 
@@ -91,20 +96,20 @@ This makes demo mode a realistic stress test of the detector; the test suite ass
 ## Data Storage
 
 - **API:** `localStorage`
-- **Record format** (`v` must equal `CONSTANTS.VERSION`, currently 4; `duration` and sample `t` are in seconds):
+- **Record format** (version 5, duration and sample time in seconds):
   ```json
   {
     "id": 1234567890123,
-    "v": 4,
+    "v": 5,
     "timestamp": "2026-01-01T10:00:00.000Z",
     "duration": 60.0,
     "avgBpm": 72,
-    "samples": [{ "t": 0, "v": 0.3 }, ...]
+    "samples": [{ "t": 5.01, "v": 0.3, "bpm": 72, "threshold": 0.13, "beat": true }]
   }
   ```
-- **Version field (`v`):** Records with wrong version are filtered out on load
+- **Compatibility**. Read versions 4 and 5. A null signal marks a gap. Zero BPM means no estimate and is excluded from statistics. The optional beat flag marks candidate peaks.
 - **Max records:** Configurable (`Config.maxRecords`, Settings tab)
-- **Max storage:** 5 MB quota; triggers oldest-batch deletion at 95% usage
+- **Max storage:** 5 MB nominal estimate. Actual localStorage quota varies. Oldest records are evicted on quota failure.
 - **Export:** JSON blob download via `Storage.exportAll()`
 
 ---
@@ -112,7 +117,7 @@ This makes demo mode a realistic stress test of the detector; the test suite ass
 ## Service Worker (`sw.js`)
 
 - **Cache name:** `CACHE_NAME` in `sw.js` (increment version string to force cache refresh). `APP_CACHE` in `script.js` must be kept in sync — it drives the version display in Settings.
-- **Cached assets:** `./`, `./index.html`, `./script.js`, `./manifest.json`, `./icon.svg`
+- **Cached assets:** `./`, `./index.html`, `./style.css`, `./script.js`, `./manifest.json`, `./icon.svg`
 - **Strategy:** Cache-first, network fallback
 - **Activation:** `skipWaiting()` + deletes previous cache versions
 
@@ -137,7 +142,7 @@ To bust the cache after changes, update the `CACHE_NAME` constant in `sw.js`.
 
 ### CSS
 
-- All CSS is embedded in `<style>` within `index.html` — no external stylesheets
+- Keep the app styles in the offline-cached `style.css`
 - Mobile-first, responsive; uses CSS custom properties and `env(safe-area-inset-*)` for notch support
 - No CSS framework or preprocessor
 
@@ -165,11 +170,11 @@ Then open `http://localhost:8080` in a mobile browser or desktop Chrome with Dev
 ### Camera Testing on Desktop
 
 - Use Chrome DevTools → More tools → Sensors to simulate, or
-- Use the built-in **Simulate mode** (Settings tab → Simulate button + Target BPM slider) which runs `generateSimulation()` instead of the camera
+- Use the built-in **Simulate mode** (Try demo + Demo target slider) which runs `generateSimulation()` instead of the camera
 
 ### Making Changes
 
-1. Edit `index.html` (HTML structure or CSS) or `script.js` (logic)
+1. Edit `index.html` (structure), `style.css` (styles) or `script.js` (logic)
 2. If you add new cached assets, update the `ASSETS` array in `sw.js`
 3. If the record data format changes, increment `CONSTANTS.VERSION` and update the record format documentation above
 4. If cache-busting is needed, increment `CACHE_NAME` in `sw.js` (and `APP_CACHE` in `script.js`)
@@ -179,7 +184,7 @@ Then open `http://localhost:8080` in a mobile browser or desktop Chrome with Dev
 
 ```bash
 node test/run-tests.js                 # test ./script.js (exit code 0 = green)
-node test/run-tests.js /path/to/old.js # run the same suite against another version
+node test/run-tests.js /path/to/old.js # run the original regression suite against an older script
 ```
 
 The suite loads the **real, unmodified `script.js`** into a Node `vm` sandbox (`test/harness.js` stubs the DOM and seeds `Math.random`, so runs are deterministic) and drives synthetic PPG signals through the same `SignalProcessor.normalize → BeatDetector.process` path the browser uses. Coverage:
@@ -190,6 +195,7 @@ The suite loads the **real, unmodified `script.js`** into a Node `vm` sandbox (`
 - Demo-mode pipeline: simulated signal at the slider BPM must read back within tolerance
 - Simulation realism: noise present, reproducible by seed, HRV jitter in range
 - FFT mode estimate at 200 BPM
+- Synthetic RGB frames, missed and duplicate frames, jitter, stalls, lost contact, flicker, noise, review gaps, old and new storage formats and offline cache assets
 - Mode/state-machine regressions (driven through the real `setMode`/`openReview`/`saveRecording` with faked `getUserMedia`): transitions requested mid-transition are queued rather than dropped, mode-owned overlays are cleared on every transition, concurrent Save taps store a single record, Save button hidden for un-saveable captures
 
 When changing detector or simulation constants, add/adjust a scenario rather than hand-tuning blind.
@@ -210,7 +216,7 @@ Still verify in a browser what the harness cannot cover:
 
 | Constant | Purpose |
 |----------|---------|
-| `SIGNAL.WARMUP_FRAMES` | Frames to discard on camera start for sensor stabilization |
+| `SIGNAL.WARMUP_SECONDS` | Time for sensor stabilization after contact |
 | `SIGNAL.NORMALIZATION_WINDOW` | Normalization sliding window size (frames) |
 | `BEAT_DETECTION.DECAY_PER_SECOND` | Time-based running-max decay (frame-rate independent) |
 | `BEAT_DETECTION.REFRACTORY_MIN/MAX_MS` | Beat detector lockout range (ms) |
@@ -218,7 +224,7 @@ Still verify in a browser what the harness cannot cover:
 | `BPM.DEFAULT_WINDOW` | Number of beats used for the trimmed-mean BPM |
 | `BPM.SMOOTHING` | Exponential smoothing factor for BPM display |
 | `SIMULATION.HRV_JITTER` etc. | Demo-mode realism: HRV, amplitude jitter, noise, wander, artifacts |
-| `STORAGE.QUOTA_CRITICAL` | localStorage usage fraction triggering auto-deletion |
+| `STORAGE.QUOTA_CRITICAL` | Origin quota fraction above which saving is blocked |
 | `VERSION` | Record format version; increment on schema changes |
 
 ---

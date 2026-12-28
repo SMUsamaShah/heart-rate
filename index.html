@@ -2,608 +2,182 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>Pulse Monitor v2.7</title>
-    
-    <meta name="theme-color" content="#0f172a">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>Pulse Monitor</title>
+    <meta name="theme-color" content="#0c0e14">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="Pulse">
-
     <link rel="icon" href="icon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="icon.svg">
     <link rel="manifest" href="manifest.json">
-
-    <style>
-        :root {
-            --bg-dark: #0f172a;
-            --bg-medium: #1e293b;
-            --bg-light: #334155;
-            --text-color: #e2e8f0;
-            --text-muted: #94a3b8;
-            --primary: #0ea5e9;
-            --success: #10b981;
-            --danger: #ef4444;
-            --warning: #f59e0b;
-        }
-        
-        body {
-            margin: 0;
-            height: 100vh;
-            display: flex;
-            flex-direction: column;
-            background: var(--bg-dark);
-            color: var(--text-color);
-            font-family: system-ui, -apple-system, sans-serif;
-            overflow: hidden;
-            touch-action: none;
-            user-select: none;
-        }
-        
-        header {
-            padding: 8px 16px;
-            background: rgba(15, 23, 42, 0.8);
-            border-bottom: 1px solid #334155;
-            backdrop-filter: blur(12px);
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-        }
-        
-        #canvasContainer {
-            flex: 1;
-            position: relative;
-            background: black;
-        }
-        
-        canvas {
-            display: block;
-            width: 100%;
-            height: 100%;
-        }
-        
-        .canvas-preview {
-            width: 32px;
-            height: 32px;
-            border: 1px solid #475569;
-            background: black;
-            image-rendering: pixelated;
-        }
-        
-        video {
-            display: none;
-        }
-        
-        .tabs {
-            display: flex;
-            border-bottom: 1px solid #334155;
-            background: rgba(30, 41, 59, 0.5);
-        }
-        
-        .tab {
-            flex: 1;
-            padding: 12px;
-            background: none;
-            border: none;
-            color: var(--text-muted);
-            cursor: pointer;
-        }
-        
-        .tab.active {
-            background: var(--bg-light);
-            color: var(--primary);
-            border-bottom: 2px solid var(--primary);
-        }
-        
-        .tab-content {
-            display: none;
-            padding: 16px;
-            overflow-y: auto;
-            height: calc(45vh - 48px);
-            min-height: 212px;
-        }
-        
-        .tab-content:not(.hidden) {
-            display: block;
-        }
-        
-        .storage-bar {
-            height: 100%;
-            background: #0ea5e9;
-            transition: width 0.3s;
-        }
-        
-        .storage-bar.warning {
-            background: #f59e0b;
-        }
-        
-        .storage-bar.critical {
-            background: #ef4444;
-        }
-        
-        .controls {
-            height: 45vh;
-            min-height: 260px;
-            background: rgba(15, 23, 42, 0.92);
-            border-top: 1px solid #334155;
-            backdrop-filter: blur(12px);
-            display: flex;
-            flex-direction: column;
-            padding-bottom: env(safe-area-inset-bottom);
-        }
-        
-        .btn-group {
-            display: grid;
-            grid-template-columns: repeat(3, 1fr);
-            gap: 8px;
-            margin-bottom: 12px;
-        }
-        
-        button {
-            padding: 12px;
-            font-size: 14px;
-            font-weight: bold;
-            cursor: pointer;
-        }
-        
-        #simulateBtn { background: #a855f7; color: white; }
-
-        #saveBtn {
-            position: absolute;
-            bottom: 16px;
-            right: 16px;
-            padding: 12px 24px;
-            background: #10b981;
-            color: white;
-            border: none;
-            border-radius: 8px;
-            font-size: 14px;
-            font-weight: bold;
-            cursor: pointer;
-            z-index: 10;
-            box-shadow: 0 4px 12px rgba(0,0,0,0.4);
-        }
-        
-        input[type="range"] {
-            width: 100%;
-            margin: 8px 0;
-        }
-        
-        input[type="range"].scrubber {
-            appearance: none;
-            background: transparent;
-            height: 20px;
-        }
-        
-        input[type="range"].scrubber::-webkit-slider-runnable-track {
-            height: 6px;
-            background: #334155;
-            border-radius: 3px;
-        }
-        
-        input[type="range"].scrubber::-webkit-slider-thumb {
-            appearance: none;
-            width: 18px;
-            height: 18px;
-            border-radius: 50%;
-            background: #38bdf8;
-            margin-top: -6px;
-            cursor: pointer;
-        }
-        
-        .recordings {
-            display: flex;
-            flex-direction: column;
-            gap: 8px;
-        }
-        
-        .recording-item {
-            padding: 12px;
-            background: var(--bg-medium);
-            border: 1px solid var(--bg-light);
-            border-radius: 4px;
-            cursor: pointer;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-        }
-        
-        .recording-item:hover {
-            background: var(--bg-light);
-        }
-        
-        .delete-btn {
-            padding: 4px 8px;
-            background: none;
-            color: #64748b;
-            border: none;
-            cursor: pointer;
-            font-size: 18px;
-        }
-        
-        .delete-btn:hover {
-            color: var(--danger);
-        }
-        
-        .overlay {
-            position: absolute;
-            inset: 0;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            background: rgba(0, 0, 0, 0.6);
-            pointer-events: none;
-        }
-        
-        .review-controls {
-            display: none;
-            position: absolute;
-            bottom: 16px;
-            left: 16px;
-            right: 16px;
-            padding: 16px;
-            background: rgba(30, 41, 59, 0.95);
-            border: 1px solid #475569;
-            border-radius: 8px;
-            backdrop-filter: blur(12px);
-        }
-        
-        .review-controls.active {
-            display: block;
-        }
-        
-        .hidden { display: none; }
-        
-        .warning {
-            position: absolute;
-            top: 16px;
-            left: 0;
-            right: 0;
-            text-align: center;
-            pointer-events: none;
-        }
-        
-        .warning span {
-            display: inline-block;
-            padding: 4px 12px;
-            background: rgba(127, 29, 29, 0.9);
-            color: white;
-            font-size: 10px;
-            font-weight: bold;
-            border: 1px solid var(--danger);
-            border-radius: 12px;
-        }
-        
-        .scroller::-webkit-scrollbar {
-            width: 4px;
-        }
-        
-        .scroller::-webkit-scrollbar-track {
-            background: rgba(30, 41, 59, 0.3);
-        }
-        
-        .scroller::-webkit-scrollbar-thumb {
-            background: #475569;
-            border-radius: 2px;
-        }
-        
-        .toggle-row {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 8px 0;
-        }
-        
-        .setting-row {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 8px 0;
-        }
-        
-        .setting-row input[type="number"] {
-            width: 64px;
-            padding: 4px;
-            background: var(--bg-dark);
-            border: 1px solid var(--bg-light);
-            border-radius: 4px;
-            color: var(--text-color);
-            text-align: center;
-        }
-        
-        small {
-            display: block;
-            font-size: 10px;
-            color: #64748b;
-        }
-        
-        .camera-stats {
-            border-top: 1px solid var(--bg-light);
-            padding-top: 12px;
-            margin-top: 12px;
-        }
-        
-        .camera-stats h4 {
-            font-size: 10px;
-            font-weight: bold;
-            color: #64748b;
-            text-transform: uppercase;
-            letter-spacing: 0.05em;
-            margin-bottom: 8px;
-        }
-        
-        .camera-stats > div {
-            display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 8px;
-            font-family: monospace;
-            font-size: 10px;
-            color: var(--text-muted);
-        }
-        
-        .camera-stats > div > div {
-            background: var(--bg-dark);
-            padding: 6px;
-            border-radius: 4px;
-        }
-        
-        .camera-stats span {
-            color: var(--text-color);
-        }
-        
-        .version {
-            text-align: center;
-            padding-top: 12px;
-            font-family: monospace;
-            font-size: 10px;
-            color: #475569;
-        }
-        
-        
-        .toggle-checkbox {
-            position: relative;
-            width: 40px;
-            height: 20px;
-            appearance: none;
-            background: #475569;
-            border-radius: 10px;
-            cursor: pointer;
-        }
-        
-        .toggle-checkbox:checked {
-            background: var(--primary);
-        }
-        
-        .toggle-checkbox::before {
-            content: '';
-            position: absolute;
-            width: 16px;
-            height: 16px;
-            border-radius: 50%;
-            background: white;
-            top: 2px;
-            left: 2px;
-            transition: left 0.2s;
-        }
-        
-        .toggle-checkbox:checked::before {
-            left: 22px;
-        }
-
-        #installBanner {
-            position: absolute;
-            bottom: 0;
-            left: 0;
-            right: 0;
-            background: rgba(15, 23, 42, 0.97);
-            border-top: 1px solid #0ea5e9;
-            padding: 10px 14px;
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            z-index: 100;
-        }
-
-        #installBanner.hidden { display: none; }
-
-        #installBanner .install-text {
-            flex: 1;
-            min-width: 0;
-        }
-
-        #installBanner .install-text strong {
-            display: block;
-            font-size: 13px;
-            color: var(--text-color);
-        }
-
-        #installBanner .install-text small {
-            font-size: 11px;
-            color: var(--text-muted);
-            display: block;
-        }
-
-        #installBtn {
-            background: var(--primary);
-            color: white;
-            border: none;
-            border-radius: 6px;
-            padding: 8px 14px;
-            font-size: 13px;
-            font-weight: bold;
-            cursor: pointer;
-            flex-shrink: 0;
-        }
-
-        #installDismissBtn {
-            background: none;
-            border: none;
-            color: var(--text-muted);
-            font-size: 22px;
-            cursor: pointer;
-            padding: 0 4px;
-            flex-shrink: 0;
-            line-height: 1;
-        }
-    </style>
+    <link rel="stylesheet" href="style.css">
 </head>
 <body>
+    <svg width="0" height="0" aria-hidden="true" class="symbols">
+        <symbol id="play" viewBox="0 0 24 24"><path d="M7 4.7Q7 3 8.6 4l12 7q1.4 1 0 2l-12 7Q7 21 7 19.3Z"/></symbol>
+        <symbol id="camera" viewBox="0 0 24 24"><path d="M3 7h3l2-3h8l2 3h3a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Z"/><circle cx="12" cy="13" r="4"/></symbol>
+        <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+        <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+        <symbol id="trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></symbol>
+        <symbol id="expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/></symbol>
+        <symbol id="shrink" viewBox="0 0 24 24"><path d="M9 4v5H4m16 0h-5V4M4 15h5v5m6 0v-5h5"/></symbol>
+        <symbol id="stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></symbol>
+        <symbol id="settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.4"/><path d="m9.5 4 .6-2h3.8l.6 2 2.2 1.3 2.1-.4 2 3.4-1.5 1.6v4.2l1.5 1.6-2 3.4-2.1-.4-2.2 1.3-.6 2h-3.8l-.6-2-2.2-1.3-2.1.4-2-3.4 1.5-1.6V9.9L3.2 8.3l2-3.4 2.1.4Z"/></symbol>
+        <symbol id="clock" viewBox="0 0 24 24"><path d="M3 4v5h5M3.3 9a9 9 0 1 1 .7 8M12 7v5l3 2"/></symbol>
+        <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></symbol>
+    </svg>
 
-    <header>
-        <div>
-            <small>HEART RATE</small>
-            <div>
-                <span id="bpmDisplay" style="font-size: 2em; font-family: monospace;">--</span>
-                <span id="modeBadge" class="hidden"></span>
-            </div>
+    <header class="row">
+        <div class="brand"><img src="icon.svg" alt="" width="38" height="38">Pulse</div>
+        <div class="actions">
+            <button id="simulateBtn" class="quiet"><svg aria-hidden="true"><use href="#play"/></svg><span id="demoLabel">Try demo</span></button>
+            <button id="tabSettings" class="icon-button" aria-label="Settings" aria-controls="contentSettings" aria-expanded="false">
+                <svg aria-hidden="true"><use href="#settings"/></svg>
+            </button>
         </div>
-        <canvas id="previewCanvas" width="30" height="30" class="canvas-preview hidden"></canvas>
     </header>
 
-    <div id="canvasContainer">
-        <canvas id="ppgCanvas"></canvas>
-        <video id="videoElement" playsinline></video>
-        
-        <div id="instructionOverlay" class="overlay">
-            <div>
-                <p><strong>Ready to Measure</strong></p>
-                <p>Tap screen to start recording.</p>
-                <p><small>Cover the back camera &amp; flash gently with your fingertip.</small></p>
+    <main>
+        <section class="panel monitor" aria-label="Pulse monitor">
+            <div id="instructionOverlay" class="welcome">
+                <div class="art" aria-hidden="true">
+                    <svg class="illustration" viewBox="0 0 560 270" fill="none">
+                        <defs>
+                            <linearGradient id="heartFill" x1=".2" y1="0" x2=".72" y2="1">
+                                <stop stop-color="#ff967f"/><stop offset=".42" stop-color="#ff5266"/><stop offset="1" stop-color="#da1649"/>
+                            </linearGradient>
+                            <linearGradient id="trace">
+                                <stop stop-color="#ff5168" stop-opacity="0"/><stop offset=".3" stop-color="#ff6479"/>
+                                <stop offset=".37" stop-color="#fff3ef"/><stop offset=".63" stop-color="#fff3ef"/>
+                                <stop offset=".7" stop-color="#ff6479"/><stop offset="1" stop-color="#ff5168" stop-opacity="0"/>
+                            </linearGradient>
+                            <path id="traceLine" d="M0 137h96l10-12 10 12h28l8-6 11 6h63l10-16 13 31 17-63 20 92 16-59 10 15h69l11-12 11 12h43l9-6 10 6h95"/>
+                        </defs>
+                        <g stroke="#ff6579" stroke-width="1">
+                            <circle cx="280" cy="136" r="133" opacity=".09"/>
+                            <circle cx="280" cy="136" r="111" opacity=".2" stroke-dasharray="2 6"/>
+                            <circle cx="280" cy="136" r="93" opacity=".19"/>
+                            <circle cx="280" cy="136" r="78" opacity=".23"/>
+                        </g>
+                        <g fill="#ff7583"><circle cx="197" cy="62" r="2.7"/><circle cx="359" cy="185" r="2.7"/><circle cx="212" cy="250" r="2" opacity=".6"/></g>
+                        <path class="heart" d="M280 201C269 194 210 156 210 115C210 75 254 62 280 93C306 62 350 75 350 115C350 156 291 194 280 201Z" fill="url(#heartFill)"/>
+                        <path d="M221 111C223 94 237 85 251 88" stroke="#ffb3a0" opacity=".8" stroke-linecap="round" stroke-width="4"/>
+                        <use href="#traceLine" stroke="url(#trace)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                </div>
+                <h1>Measure your pulse</h1>
+                <p>Gently cover the rear camera and flash with your fingertip. Hold still while you measure.</p>
             </div>
-        </div>
 
-        <div id="saturationWarning" class="warning hidden">
-            <span>⚠️ SIGNAL CLIPPING - Move finger slightly</span>
-        </div>
-        
-        <div id="torchWarning" class="warning hidden" style="top: 48px;">
-            <span>⚠️ Camera flash unavailable - Ensure good lighting</span>
-        </div>
-
-        <button id="saveBtn" class="hidden">Save</button>
-
-        <div id="installBanner" class="hidden">
-            <div class="install-text">
-                <strong>Install Pulse Monitor</strong>
-                <small id="installHint">Add to home screen for quick access</small>
+            <div id="meter" class="hidden">
+                <div class="row">
+                    <span id="modeBadge"></span>
+                    <time id="timerDisplay">00:00</time>
+                </div>
+                <div class="readout">
+                    <span id="bpmDisplay">--</span>
+                    <span class="unit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21C9 18 2 14 2 8a5.5 5.5 0 0 1 10-3 5.5 5.5 0 0 1 10 3c0 6-7 10-10 13Z"/></svg>BPM</span>
+                </div>
+                <div class="signal" id="signalStatus" role="status"></div>
+                <div class="chart">
+                    <div class="row">
+                        <label for="windowSelect">Waveform</label>
+                        <canvas id="previewCanvas" width="30" height="30" class="hidden" aria-label="Camera preview"></canvas>
+                        <select id="windowSelect" aria-label="Time window">
+                            <option value="10">10 s</option><option value="20">20 s</option><option value="30">30 s</option>
+                        </select>
+                        <button class="icon-button" id="expandBtn" aria-label="Expand waveform" aria-pressed="false"><svg aria-hidden="true"><use id="expandIcon" href="#expand"/></svg></button>
+                    </div>
+                    <div id="canvasContainer">
+                        <canvas id="ppgCanvas" aria-label="Pulse waveform"></canvas>
+                    </div>
+                </div>
+                <div class="stats">
+                    <div>Minimum<strong id="minBpmDisplay">--</strong></div>
+                    <div>Average<strong id="avgBpmDisplay">--</strong></div>
+                    <div>Maximum<strong id="maxBpmDisplay">--</strong></div>
+                </div>
+                <div class="hidden" id="simControls">
+                    <label for="bpmSlider" class="row">Demo target <b><span id="targetBpmValue">75</span> BPM</b></label>
+                    <input type="range" id="bpmSlider" min="40" max="240" value="75">
+                </div>
+                <div id="reviewControls" class="review-controls">
+                    <label for="historySlider" class="row">Timeline <span id="reviewTimeDisplay"></span></label>
+                    <input type="range" id="historySlider" min="1" max="100" value="100">
+                    <div class="button-row">
+                        <button id="exportImgBtn"><svg aria-hidden="true"><use href="#download"/></svg>Save graph</button>
+                        <button class="primary" id="backToLiveBtn">Done</button>
+                    </div>
+                </div>
+                <p id="saturationWarning" class="notice hidden">Too bright. Move your fingertip slightly.</p>
+                <p id="torchWarning" class="notice hidden">Flash unavailable. Use a bright light.</p>
             </div>
-            <button id="installBtn">Install</button>
-            <button id="installDismissBtn" aria-label="Dismiss">&#x2715;</button>
-        </div>
 
-        <div id="reviewControls" class="review-controls">
-            <div>
-                <span>Timeline</span>
-                <span id="reviewTimeDisplay">Live</span>
+            <video id="videoElement" muted playsinline></video>
+            <p class="notice hidden" id="cameraError" role="alert"></p>
+            <div class="button-row" id="captureControls">
+                <button id="saveBtn" class="hidden">Save</button>
+                <button id="measureBtn" class="primary">
+                    <svg aria-hidden="true"><use id="measureIcon" href="#camera"/></svg>
+                    <span id="measureLabel">Start measuring</span>
+                </button>
             </div>
-            <input type="range" id="historySlider" min="0" max="100" value="100" class="scrubber">
-            <div class="btn-group">
-                <button id="exportImgBtn">Save Graph Img</button>
-                <button id="backToLiveBtn">Done</button>
-            </div>
-        </div>
+        </section>
+
+        <aside class="panel" aria-label="Recordings and settings">
+            <section id="contentHistory">
+                <div class="row section-head">
+                    <h2><svg aria-hidden="true"><use href="#clock"/></svg>History<span id="recordCount"></span></h2>
+                    <button id="exportJsonBtn" class="quiet"><svg aria-hidden="true"><use href="#download"/></svg>Export all</button>
+                </div>
+                <div id="savedList"></div>
+                <div id="emptyState" class="hidden">
+                    <svg viewBox="0 0 82 64" aria-hidden="true" class="empty-icon">
+                        <rect x="19" y="7" width="53" height="42" rx="8" transform="rotate(10 45 28)" fill="#202430" stroke="#363c4a"/>
+                        <rect x="9" y="16" width="56" height="41" rx="8" fill="#282d3a" stroke="#444b5b"/>
+                        <path d="M18 37h8l5-8 7 15 6-11 4 4h8" stroke="#a8b0c2" stroke-width="2.5"/>
+                    </svg>
+                    <h3>No recordings yet</h3>
+                    <p id="emptyHint">Your saved measurements will appear here.</p>
+                </div>
+                <div class="privacy"><svg aria-hidden="true"><use href="#lock"/></svg>Stored only on this device</div>
+            </section>
+
+            <section id="contentSettings" class="hidden">
+                <div class="row section-head">
+                    <h2><svg aria-hidden="true"><use href="#settings"/></svg>Settings</h2>
+                    <button id="tabHistory" class="icon-button" aria-label="Close settings"><svg aria-hidden="true"><use href="#close"/></svg></button>
+                </div>
+                <div class="settings-list">
+                    <label>Camera preview<input type="checkbox" id="settingPreview"></label>
+                    <label>Save automatically<input type="checkbox" id="settingAutoSave"></label>
+                    <label><span>Stop after<small>Seconds · 0 for manual</small></span><input type="number" inputmode="numeric" id="settingAutoStop" min="0" max="300"></label>
+                    <label><span>Average over<small>Beats · 2 to 50</small></span><input type="number" inputmode="numeric" id="settingBpmWindow" min="2" max="50"></label>
+                    <label><span>FFT estimate<small>Use the spectrum when it agrees with the pulse timing.</small></span><input type="checkbox" id="settingUseFFT"></label>
+                    <label><span>Recording limit<small>0 for available space</small></span><input type="number" inputmode="numeric" id="settingMaxRecords" min="0" max="1000"></label>
+                    <div class="row"><strong>Local storage</strong><span id="storageInfo"></span></div>
+                    <div class="storage-track"><div id="storageBar"></div></div>
+                    <button id="deleteOldestBtn" class="quiet"><svg aria-hidden="true"><use href="#trash"/></svg><span id="deleteOldestLabel">Delete oldest</span></button>
+                    <details>
+                        <summary>Camera details</summary>
+                        <div class="camera-stats">
+                            <div>Size <span id="statRes">--</span></div><div>FPS <span id="statFps">--</span></div>
+                            <div>Exposure <span id="statExp">--</span></div><div>ISO <span id="statIso">--</span></div>
+                        </div>
+                    </details>
+                    <small id="versionInfo"></small>
+                </div>
+            </section>
+        </aside>
+    </main>
+
+    <div id="installBanner" class="panel row hidden">
+        <div><strong>Install Pulse</strong><small id="installHint">Add to your home screen for quick access.</small></div>
+        <button id="installBtn">Install</button>
+        <button id="installDismissBtn" class="icon-button" aria-label="Dismiss"><svg aria-hidden="true"><use href="#close"/></svg></button>
     </div>
-
-    <div class="controls">
-        <div class="tabs">
-            <button id="tabHistory" class="tab active">History</button>
-            <button id="tabSettings" class="tab">Settings</button>
-        </div>
-
-        <div id="contentHistory" class="tab-content scroller">
-            <div style="padding: 12px; border-bottom: 1px solid #334155; background: rgba(30, 41, 59, 0.3); margin: -16px -16px 16px -16px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-                    <span style="font-size: 10px; font-weight: bold; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em;">Storage</span>
-                    <span id="storageInfo" style="font-size: 10px; font-family: monospace; color: #64748b;">--</span>
-                </div>
-                <div style="width: 100%; background: #334155; border-radius: 9999px; height: 8px; overflow: hidden;">
-                    <div id="storageBar" class="storage-bar" style="width: 0%"></div>
-                </div>
-            </div>
-
-            <div style="padding: 8px 12px; background: rgba(30, 41, 59, 0.5); font-size: 10px; font-weight: bold; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; display: flex; justify-content: space-between; align-items: center; margin: -16px -16px 12px -16px;">
-                <span id="recordCount">0 Recordings</span>
-                <div style="display: flex; gap: 8px;">
-                    <button id="deleteOldestBtn" style="color: #f87171; padding: 4px; background: none; border: none; cursor: pointer; font-size: 10px;">Del Oldest</button>
-                    <button id="exportJsonBtn" style="color: #38bdf8; padding: 4px; background: none; border: none; cursor: pointer; font-size: 10px;">Export All ⬇</button>
-                </div>
-            </div>
-
-            <div id="savedList" class="recordings"></div>
-            <div id="emptyState" class="hidden" style="text-align: center; color: #475569; padding: 48px 0;">
-                <div style="margin-bottom: 8px;">No recordings yet</div>
-                <div style="font-size: 12px; color: #334155;">Tap the screen above to start recording</div>
-            </div>
-        </div>
-
-        <div id="contentSettings" class="tab-content scroller">
-            <div class="toggle-row">
-                <label>Camera Preview</label>
-                <input type="checkbox" id="settingPreview" class="toggle-checkbox">
-            </div>
-            
-            <div class="setting-row">
-                <label>
-                    Auto-Stop (seconds)
-                    <small>0 = Manual stop</small>
-                </label>
-                <input type="number" id="settingAutoStop" min="0" max="300" value="30">
-            </div>
-            
-            <div class="setting-row">
-                <label>
-                    BPM Averaging (Beats)
-                    <small>How many beats to average</small>
-                </label>
-                <input type="number" id="settingBpmWindow" min="2" max="50" value="4">
-            </div>
-            
-            <div class="setting-row">
-                <label>
-                    Max Recordings
-                    <small>0 = No limit (until full)</small>
-                </label>
-                <input type="number" id="settingMaxRecords" min="0" max="1000" value="20">
-            </div>
-            
-            <div class="toggle-row">
-                <label>Auto-Save on Stop</label>
-                <input type="checkbox" id="settingAutoSave" class="toggle-checkbox">
-            </div>
-
-            <div class="toggle-row">
-                <label>FFT Beat Detection</label>
-                <input type="checkbox" id="settingUseFFT" class="toggle-checkbox">
-            </div>
-            
-            <div class="setting-row">
-                <label>
-                    Simulate Mode
-                    <small>Generate synthetic heart rate signal</small>
-                </label>
-                <button id="simulateBtn">Simulate</button>
-            </div>
-
-            <div id="simControls">
-                <label>Target BPM: <span id="targetBpmValue">75</span></label>
-                <input type="range" id="bpmSlider" min="40" max="220" value="75">
-            </div>
-
-            <div class="camera-stats">
-                <h4>Camera Specs</h4>
-                <div id="cameraStats">
-                    <div>Res: <span id="statRes">--</span></div>
-                    <div>FPS: <span id="statFps">--</span></div>
-                    <div>Exp: <span id="statExp">--</span></div>
-                    <div>ISO: <span id="statIso">--</span></div>
-                </div>
-            </div>
-            
-            <div class="version">Pulse Monitor · <span id="versionInfo">…</span></div>
-        </div>
-    </div>
-
-
-<script src="script.js" defer></script>
+    <footer>Estimates only. Pulse is not a medical device.</footer>
+    <script src="script.js" defer></script>
 </body>
 </html>

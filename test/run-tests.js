@@ -471,6 +471,10 @@ const domEl = (app, id) => app.context.document.getElementById(id);
     }
 
     // ------------------------------------------------------------------------
+    if (!process.argv[2] || path.resolve(SCRIPT) === path.resolve(__dirname, '..', 'script.js')) {
+        await require('./camera-tests')(SCRIPT, check, section);
+    }
+
     console.log(`\n${passed + failed} checks: ${passed} passed, ${failed} failed`);
     process.exit(failed ? 1 : 0);
 })();

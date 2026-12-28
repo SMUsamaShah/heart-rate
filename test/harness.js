@@ -41,7 +41,8 @@ function makeContext2d() {
     const noop = () => {};
     return new Proxy({}, {
         get(target, prop) {
-            if (prop === 'getImageData') {
+            if (prop === 'createLinearGradient') return () => ({ addColorStop: noop });
+            if (!(prop in target) && prop === 'getImageData') {
                 return (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4) });
             }
             return prop in target ? target[prop] : noop;
@@ -63,6 +64,7 @@ function makeElement(id) {
         textContent: '',
         className: '',
         style: {},
+        setAttribute: () => {},
         width: 360,
         height: 240,
         min: '',
