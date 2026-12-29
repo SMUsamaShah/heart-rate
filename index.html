@@ -103,6 +103,10 @@
                     <input type="range" id="bpmSlider" min="40" max="240" value="75">
                 </div>
                 <div id="reviewControls" class="review-controls">
+                    <div class="row" id="reviewAnalysis">
+                        <span id="analysisLabel" aria-live="polite">Saved readings</span>
+                        <button id="reanalyseBtn" class="quiet">Reanalyse</button>
+                    </div>
                     <label for="historySlider" class="row">Timeline <span id="reviewTimeDisplay"></span></label>
                     <input type="range" id="historySlider" min="1" max="100" value="100">
                     <div class="button-row">

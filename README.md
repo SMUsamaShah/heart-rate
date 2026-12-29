@@ -11,6 +11,7 @@ The line shows the optical signal. White dots mark candidate peaks and the dashe
 - A dash in the BPM display means the app has no reliable estimate at that point. The waveform can still be useful. A break in the line marks missing or rejected camera data.
 - Motion, pressure changes, uneven light and irregular pulses can cause missed or incorrect readings. Periodic movement can look like a pulse. The checks below use generated signals. Pulse has no clinical validation and should not be used for medical decisions.
 - Select a recording in **History** and drag the timeline to inspect a moment. **Save graph** downloads the visible window as a PNG. **Export all** downloads a JSON copy of the full recordings.
+- Tap **Reanalyse** to check a saved waveform with the current detector. **Show saved** brings back the original readings at the same timeline position. Both views leave the recording unchanged.
 
 ## Storage
 

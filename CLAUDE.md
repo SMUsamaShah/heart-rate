@@ -72,15 +72,17 @@ Mode transitions are managed by `AppState.mode` via `setMode()`; review mode is 
 2. Downsample each new frame to 30×30 and average the green channel. Check colour, darkness, clipping and large brightness steps before normalisation.
 3. Reacquire the baseline after loss of contact or a frame gap over 400 ms. Warm up for 0.65 seconds. Subtract a time-based moving baseline and apply adaptive gain.
 4. Resample up to five seconds of bandpassed data on a uniform grid. Check autocorrelation, energy at the candidate frequency, recent cycles and consecutive agreement. A shorter 2.8-second window tracks rapid changes. A longer window supports slower rates.
-5. Use the smoothed inter-beat rate or optional FFT estimate when close to the periodic rate. Clear the display on inadequate signal. These are engineering heuristics tested on synthetic signals.
+5. When the short window has no clear period, check whether the rising edges repeat. Require the same signal quality checks and agreement with the inter-beat rate within 8%.
+6. Use the smoothed inter-beat rate or optional FFT estimate when close to the periodic rate. Clear the display on inadequate signal. These are engineering heuristics tested on synthetic signals.
 
 ### Beat Detection (`BeatDetector`)
 
 - Maintains a **running maximum** with time-based decay (`DECAY_PER_SECOND`, ≈0.99/frame at 30fps) so the threshold behaves the same at 15/30/60fps
-- **Dynamic threshold** = 45% of running max (minimum baseline enforced)
+- **Dynamic threshold** starts at 45% of the running maximum. Near the expected next beat, a strong rise from the preceding trough can qualify at a lower threshold. The minimum is the larger of the base threshold and half the usual threshold.
+- Confirm the peak on a clear fall within 200 ms. Mark the highest sampled point and use its timestamp for intervals.
 - **Refractory period** = 200–1000ms, adapting to `REFRACTORY_FACTOR` (0.45) × current beat interval. **The factor must stay < 0.5**: at ≥ 0.5, a sudden heart-rate rise (e.g. 75 → 200 BPM) makes every other beat land inside the refractory window and the detector locks permanently onto half the real rate. This is covered by a regression test.
 - **BPM** = trimmed mean (drop top/bottom quarter) of the last N inter-beat intervals (default window: 8 beats), smoothed with factor 0.7. The trimming makes a missed beat (2× interval) or stray double-detection (0.5× interval) unable to drag the displayed BPM.
-- Review uses the displayed BPM and peak flags saved in version 5. Version 4 waveforms are replayed through `PulseTracker`.
+- Review opens with the displayed BPM and peak flags saved in version 5. Reanalyse replays the waveform through `PulseTracker` in memory and Show saved restores the original view. Version 4 waveforms are replayed automatically.
 
 ### Simulation (`generateSimulation(dt, targetBpm)`)
 

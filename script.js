@@ -24,6 +24,10 @@ const CONSTANTS = {
         DECAY_PER_SECOND: 0.74,
         THRESHOLD_MULTIPLIER: 0.45,
         BASE_THRESHOLD: 0.05,
+        TIMING_TOLERANCE: 0.25,
+        LOCAL_RISE_FRACTION: 0.55,
+        CONFIRM_FALL_FRACTION: 0.085,
+        MAX_CONFIRM_MS: 200,
         REFRACTORY_PERIOD_MS: 250,
         REFRACTORY_MIN_MS: 200,
         REFRACTORY_MAX_MS: 1000,
@@ -92,6 +96,7 @@ const CONSTANTS = {
     // Heuristics for the synthetic and camera-frame regression scenarios.
     QUALITY: {
         SHORT_WINDOW_SECONDS: 2.8,
+        UPSTROKE_SECONDS: 0.15,
         MIN_CYCLES: 2.45,
         SPARSE_FRAMES_PER_CYCLE: 6,
         MIN_CORRELATION: 0.68,
@@ -109,7 +114,7 @@ const CONSTANTS = {
 };
 
 // Must match CACHE_NAME in sw.js — used for the version display in Settings.
-const APP_CACHE = 'pulse-v13';
+const APP_CACHE = 'pulse-v14';
 
 const Config = {
     showPreview: true,
@@ -171,6 +176,9 @@ const DOM = {
     torchWarning: document.getElementById('torchWarning'),
     instructionOverlay: document.getElementById('instructionOverlay'),
     reviewControls: document.getElementById('reviewControls'),
+    reviewAnalysis: document.getElementById('reviewAnalysis'),
+    analysisLabel: document.getElementById('analysisLabel'),
+    reanalyseBtn: document.getElementById('reanalyseBtn'),
     reviewTimeDisplay: document.getElementById('reviewTimeDisplay'),
     historySlider: document.getElementById('historySlider'),
     
@@ -229,7 +237,7 @@ const AppState = {
     history: [],          // trimmed display buffer (last HISTORY_SECONDS only)
     recording: [],        // full-resolution capture buffer — what gets saved
     savedCurrent: null,  // ID of the saved capture, or null
-    reviewId: null,
+    reviewRecording: null,
     reviewData: null,
     reviewOffset: 0,
     windowSeconds: CONSTANTS.DISPLAY.WINDOW_SECONDS,
@@ -759,8 +767,9 @@ const BeatDetector = {
     threshold: CONSTANTS.BEAT_DETECTION.BASE_THRESHOLD,
     detectedBeats: [],
     bpm: 0,
-    prevSignal: 0,
-    rising: false,
+    prevSignal: null,
+    trough: Infinity,
+    pendingPeak: null,
 
     reset() {
         this.lastBeatTime = Number.NEGATIVE_INFINITY;
@@ -770,14 +779,24 @@ const BeatDetector = {
         this.threshold = CONSTANTS.BEAT_DETECTION.BASE_THRESHOLD;
         this.detectedBeats = [];
         this.bpm = 0;
-        this.prevSignal = 0;
-        this.rising = false;
+        this.prevSignal = null;
+        this.trough = Infinity;
+        this.pendingPeak = null;
     },
 
-    isPeak(prev, curr, threshold, runningMax) {
-        return prev > threshold &&
-               curr < prev &&
-               runningMax > CONSTANTS.BEAT_DETECTION.MIN_AMPLITUDE;
+    // The absolute threshold is a poor fit just after a large peak or a
+    // downward baseline shift. Only relax it near the expected next beat
+    // and require a clear rise from the preceding trough. Timing alone
+    // never creates a marker, and strong peaks need no timing prediction.
+    peakThreshold(elapsed) {
+        const cfg = CONSTANTS.BEAT_DETECTION;
+        const normal = this.runningMax * cfg.THRESHOLD_MULTIPLIER;
+        const interval = CONSTANTS.BPM.MS_PER_MINUTE / this.bpm;
+        if (!this.bpm || Math.abs(elapsed / interval - 1) > cfg.TIMING_TOLERANCE) {
+            return Math.max(cfg.BASE_THRESHOLD, normal);
+        }
+        const minRise = Math.max(cfg.MIN_AMPLITUDE, this.runningMax * cfg.LOCAL_RISE_FRACTION);
+        return Math.max(cfg.BASE_THRESHOLD, normal * 0.5, Math.min(normal, this.trough + minRise));
     },
 
     // Trimmed mean of the recent inter-beat intervals: the top and bottom
@@ -822,25 +841,35 @@ const BeatDetector = {
             Math.max(0, Math.min(timestamp - this.lastSampleTime, 100));
         this.lastSampleTime = timestamp;
 
-        this.runningMax *= Math.pow(CONSTANTS.BEAT_DETECTION.DECAY_PER_SECOND, dtMs / 1000);
-        this.threshold = Math.max(
-            this.runningMax * CONSTANTS.BEAT_DETECTION.THRESHOLD_MULTIPLIER,
-            CONSTANTS.BEAT_DETECTION.BASE_THRESHOLD
-        );
+        const cfg = CONSTANTS.BEAT_DETECTION;
+        const elapsed = timestamp - this.lastBeatTime;
+        this.runningMax = Math.max(signal, this.runningMax * Math.pow(cfg.DECAY_PER_SECOND, dtMs / 1000));
+        this.trough = Math.min(this.trough, signal);
+        this.threshold = this.peakThreshold(elapsed);
 
-        if (signal > this.runningMax) this.runningMax = signal;
+        // A one-frame dip on the way up is not necessarily the top. Wait
+        // for a short fall, keeping the time and position of the highest
+        // actual sample so live and replay put the dot in the same place.
+        if (this.pendingPeak) {
+            this.pendingPeak.age++;
+            if (timestamp - this.pendingPeak.time > cfg.MAX_CONFIRM_MS) this.pendingPeak = null;
+        }
+        if (this.prevSignal !== null && signal > this.prevSignal &&
+            signal > this.threshold && this.runningMax > cfg.MIN_AMPLITUDE &&
+            elapsed >= this.refractoryPeriod && signal - this.trough >= cfg.BASE_THRESHOLD &&
+            (!this.pendingPeak || signal > this.pendingPeak.value)) {
+            this.pendingPeak = { time: timestamp, value: signal, age: 0 };
+        }
+        this.prevSignal = signal;
 
-        let isBeat = false;
-
-        // Fire when the previous sample was above threshold and signal is now declining.
-        // Using prevSignal > threshold (not current signal) handles narrow peaks where
-        // the only above-threshold sample is immediately followed by a drop below threshold.
-        if (this.rising && BeatDetector.isPeak(this.prevSignal, signal, this.threshold, this.runningMax) &&
-            (timestamp - this.lastBeatTime) > this.refractoryPeriod) {
-
-            this.lastBeatTime = timestamp;
-            isBeat = true;
-            this.detectedBeats.push(timestamp);
+        const peak = this.pendingPeak;
+        const fall = Math.max(0.015, this.runningMax * cfg.CONFIRM_FALL_FRACTION);
+        const isBeat = peak !== null && peak.value - signal >= fall;
+        if (isBeat) {
+            this.pendingPeak = null;
+            this.trough = signal;
+            this.lastBeatTime = peak.time;
+            this.detectedBeats.push(peak.time);
 
             while(this.detectedBeats.length > bpmWindow) {
                 this.detectedBeats.shift();
@@ -862,11 +891,10 @@ const BeatDetector = {
             }
         }
 
-        // A long descending edge must not count as another peak when the
-        // refractory period expires. Keep the rising edge through plateaus.
-        if (signal !== this.prevSignal) this.rising = signal > this.prevSignal;
-        this.prevSignal = signal;
-        return { isBeat, threshold: this.threshold, bpm: Math.round(this.bpm) };
+        return {
+            isBeat, peakOffset: isBeat ? peak.age : 0,
+            threshold: this.threshold, bpm: Math.round(this.bpm)
+        };
     }
 };
 
@@ -961,6 +989,22 @@ function periodicRate({ values, sampleRate, inputRate }) {
     return 0;
 }
 
+// Baseline movement can change the shape of successive pulses while their
+// rising edges still repeat cleanly. Compare positive changes over a fixed
+// time on the uniform grid. Apply the same energy and periodicity checks.
+function upstrokeRate(window) {
+    const lag = Math.round(CONSTANTS.QUALITY.UPSTROKE_SECONDS * window.sampleRate);
+    const rises = new Float32Array(window.values.length - lag);
+    let sum = 0;
+    for (let i = 0; i < rises.length; i++) {
+        rises[i] = Math.max(0, window.values[i + lag] - window.values[i]);
+        sum += rises[i];
+    }
+    const mean = sum / rises.length;
+    for (let i = 0; i < rises.length; i++) rises[i] -= mean;
+    return periodicRate({ ...window, values: rises });
+}
+
 // Shared by live capture, demo, and replay of older recordings. The beat
 // detector tracks individual peaks. Its BPM alone is never evidence of a
 // signal, and neither is an isolated FFT peak.
@@ -1005,7 +1049,14 @@ const PulseTracker = {
                 // for a whole five-second window to turn over. Slower pulses
                 // need the longer buffer to demonstrate repeated cycles.
                 const count = Math.round(CONSTANTS.QUALITY.SHORT_WINDOW_SECONDS * window.sampleRate);
-                periodBpm = periodicRate({ ...window, values: window.values.subarray(-count) });
+                const recent = { ...window, values: window.values.subarray(-count) };
+                periodBpm = periodicRate(recent);
+                if (!periodBpm && peak.bpm) {
+                    const upstroke = upstrokeRate(recent);
+                    if (Math.abs(upstroke - peak.bpm) <= peak.bpm * CONSTANTS.QUALITY.RECHECK_TOLERANCE) {
+                        periodBpm = upstroke;
+                    }
+                }
                 if (!periodBpm && count < window.values.length) {
                     const slow = periodicRate(window);
                     if (slow < 60) periodBpm = slow;
@@ -1380,7 +1431,7 @@ async function applyMode(newMode) {
     if (oldMode === 'simulate') AppState.clearHistory();
     AppState.mode = newMode;
     AppState.reviewData = null;
-    AppState.reviewId = null;
+    AppState.reviewRecording = null;
     DOM.saturationWarning.classList.add('hidden');
     DOM.torchWarning.classList.add('hidden');
     if (newMode !== 'idle') UI.cameraError('');
@@ -1533,7 +1584,8 @@ function renderRecordingsList() {
         AppState.clearHistory();
         if (AppState.mode === 'idle') UI.updateButtonsForMode('idle');
     }
-    if (AppState.reviewId && !records.some(r => r.id === AppState.reviewId)) setMode('idle');
+    const reviewing = AppState.reviewRecording;
+    if (reviewing && !records.some(r => r.id === reviewing.id)) setMode('idle');
     DOM.savedList.innerHTML = '';
     DOM.emptyState.classList.toggle('hidden', records.length > 0);
     records.forEach(r => {
@@ -1573,30 +1625,45 @@ async function openReview(recording) {
     await setMode('review');
     if (AppState.mode !== 'review') return;
 
-    // V5 stores the actual displayed readings, including gaps. For V4,
-    // which only stored the signal, replay it through today's estimator.
+    AppState.reviewRecording = recording;
+    AppState.reviewOffset = recording.samples.length;
+    DOM.historySlider.min = 1;
+    DOM.historySlider.max = recording.samples.length;
+    DOM.historySlider.value = recording.samples.length;
+    setText(DOM.timerDisplay, clock(recording.duration));
+
+    // V4 only has the waveform. V5 opens with the captured readings and
+    // can also be replayed locally without rewriting the saved session.
+    const canCompare = recording.v >= 5 && recording.samples.every(s => Number.isFinite(s.bpm));
+    DOM.reviewAnalysis.classList.toggle('hidden', !canCompare);
+    analyseReview(!canCompare);
+}
+
+function analyseReview(reanalyse) {
+    if (AppState.mode !== 'review' || !AppState.reviewRecording) return;
     const data = [];
     const stats = new SessionStats();
-    PulseTracker.reset();
-    for (const sample of recording.samples) {
-        let { bpm, threshold, beat } = sample;
-        if (recording.v === 4 || bpm === undefined) {
+    if (reanalyse) PulseTracker.reset();
+    for (const sample of AppState.reviewRecording.samples) {
+        const point = {
+            time: sample.t, val: sample.v, threshold: sample.threshold,
+            beat: sample.beat, bpm: sample.bpm
+        };
+        if (reanalyse) {
             const result = PulseTracker.process(sample.v, sample.t);
-            bpm = result.bpm;
-            threshold = result.threshold;
-            if (result.isBeat && data.length) data.at(-1).beat = true;
+            point.bpm = result.bpm;
+            point.threshold = result.threshold;
+            point.beat = false;
+            if (result.isBeat) data.at(-result.peakOffset).beat = true;
         }
-        stats.add(bpm);
-        data.push({ time: sample.t, val: sample.v, threshold, beat, bpm });
+        stats.add(point.bpm);
+        data.push(point);
     }
-    AppState.reviewId = recording.id;
     AppState.reviewData = data;
-    DOM.historySlider.min = 1;
-    DOM.historySlider.max = data.length;
-    DOM.historySlider.value = data.length;
-    AppState.reviewOffset = data.length;
+    setText(DOM.analysisLabel, reanalyse ? 'Reanalysed' : 'Saved readings');
+    setText(DOM.reanalyseBtn, reanalyse ? 'Show saved' : 'Reanalyse');
+    DOM.reanalyseBtn.onclick = () => analyseReview(!reanalyse);
     UI.showStats(stats);
-    setText(DOM.timerDisplay, clock(recording.duration));
     showReviewPosition();
 }
 
@@ -1618,7 +1685,7 @@ function recordSample(signal, seconds, reason) {
     if (!Number.isFinite(signal)) signal = null;
     AppState.totalTime = seconds;
     const result = PulseTracker.process(signal, seconds);
-    if (result.isBeat && AppState.history.length) AppState.history.at(-1).beat = true;
+    if (result.isBeat) AppState.history.at(-result.peakOffset).beat = true;
     AppState.addHistoryPoint(seconds, signal, result.threshold, false, result.bpm);
     UI.updateBPMDisplay(result.bpm);
     UI.showStats(AppState.stats);

@@ -49,6 +49,27 @@ function measure(app, fps, bpmAt, { duration = 24, seed = 71, background } = {})
     return results;
 }
 
+// Independent synthetic pulses. Vary the DC offset and the height of
+// individual peaks while keeping their spacing and rapid rise constant.
+function varyingPeaks(fps, cycles = 16) {
+    const samples = [];
+    const period = 0.8;
+    const heights = [0.37, 0.38, 0.46, 0.12, 0.25, 0.32, 0.44, 0.13];
+    const troughs = [-0.2, -0.23, -0.11, -0.36, -0.16, -0.21, -0.09, -0.16];
+    const smooth = x => (1 - Math.cos(Math.PI * x)) / 2;
+    for (let i = 0; i < cycles * period * fps; i++) {
+        const t = i / fps;
+        const phase = t / period;
+        const k = Math.floor(phase) % heights.length;
+        const u = phase % 1;
+        const v = u < 0.25
+            ? troughs[k] + (heights[k] - troughs[k]) * smooth(u / 0.25)
+            : heights[k] + (troughs[(k + 1) % heights.length] - heights[k]) * smooth((u - 0.25) / 0.75);
+        samples.push({ t, v });
+    }
+    return samples;
+}
+
 module.exports = async function runCameraTests(script, check, section) {
     section('Fundamental rate, dropped frames and time-domain agreement');
     for (const fps of [15, 30, 60]) {
@@ -77,6 +98,77 @@ module.exports = async function runCameraTests(script, check, section) {
         const tail = points.filter(r => r.t > 6);
         check('steady ' + rate + ' BPM with camera jitter',
             tail.filter(r => Math.abs(r.bpm - rate) <= Math.max(4, rate * 0.05)).length > 0.9 * tail.length);
+    }
+
+    section('Local prominence and variable peak heights');
+    for (const fps of [15, 24, 30, 60]) {
+        const test = loadApp(script);
+        const trace = test.AppState.recording;
+        for (const { t, v } of varyingPeaks(fps)) test.context.recordSample(v, t);
+        const marked = trace.filter(p => p.beat);
+        check(`all 16 peaks marked once at ${fps}fps, including smaller peaks after tall ones`,
+            marked.length === 16 && marked.every((p, i) => Math.abs(p.time - 0.8 * i - 0.2) < 1 / fps),
+            marked.map(p => p.time.toFixed(2)).join(', '));
+        check(`BPM remains available through baseline shifts at ${fps}fps`,
+            trace.filter(p => p.time >= 4).every(p => Math.abs(p.bpm - 75) <= 4));
+    }
+    {
+        const test = loadApp(script);
+        // Two tiny dips on one rising edge. The marker belongs on the crest,
+        // even though it takes several later samples to confirm the fall.
+        const contour = [-0.2, 0.1, 0.24, 0.235, 0.32, 0.31, 0.45, 0.44, 0.43, 0.25, 0.05];
+        contour.forEach((v, i) => test.context.recordSample(v, i / 60));
+        const markers = test.AppState.recording.filter(p => p.beat);
+        check('a shoulder does not steal the marker from the highest sample',
+            markers.length === 1 && markers[0].val === 0.45);
+        check('intervals use the actual peak time', test.BeatDetector.lastBeatTime === 100);
+    }
+    {
+        const test = loadApp(script);
+        const detector = test.BeatDetector;
+        for (const { t, v } of varyingPeaks(30, 3)) detector.process(v, t * 1000, 8);
+        const last = detector.lastBeatTime;
+        for (let i = 0; i < 24; i++) {
+            // A weak bump at the expected time must not produce a beat.
+            const v = 0.04 * Math.exp(-((i - 6) ** 2) / 3);
+            detector.process(v, 2400 + 1000 * i / 30, 8);
+        }
+        check('predicted timing alone cannot fill in a missing pulse', detector.lastBeatTime === last);
+        detector.reset();
+        detector.process(-0.15, 0, 8);
+        detector.process(0.35, 30, 8);
+        detector.process(null, 60, 8);
+        check('contact loss cancels pending peaks', !detector.process(-0.2, 90, 8).isBeat);
+    }
+
+    section('Compare original and reanalysed recordings');
+    {
+        const test = loadApp(script);
+        const ctx = test.context;
+        const state = test.AppState;
+        const button = ctx.document.getElementById('reanalyseBtn');
+        const recording = {
+            id: 42, v: 5, duration: 12.8, timestamp: new Date().toISOString(), avgBpm: 0,
+            samples: varyingPeaks(30).map(({ t, v }, i) =>
+                ({ t, v, bpm: 0, threshold: 0.2, beat: i === 0 }))
+        };
+        const original = JSON.stringify(recording);
+        await ctx.openReview(recording);
+        ctx.document.getElementById('historySlider').oninput({ target: { value: 175 } });
+        check('saved view uses the original flags', state.reviewData[0].beat && !state.reviewData[174].beat);
+        button.onclick();
+        check('reanalysis replaces markers and calculates rates at the same position',
+            state.reviewOffset === 175 && !state.reviewData[0].beat && state.reviewData[174].beat &&
+            Math.abs(state.reviewData[174].bpm - 75) <= 4);
+        check('reanalysis does not modify the source or write a new recording',
+            JSON.stringify(recording) === original && !ctx.localStorage.getItem(test.CONSTANTS.STORAGE.KEY));
+        button.onclick();
+        check('show saved restores original markers and rate',
+            state.reviewData[0].beat && !state.reviewData[174].beat && state.reviewData[174].bpm === 0);
+        await ctx.openReview({ ...recording, v: 4 });
+        check('older waveforms use current analysis automatically',
+            state.reviewData[174].beat &&
+            ctx.document.getElementById('reviewAnalysis').classList.contains('hidden'));
     }
 
     section('No pulse, loss of contact and camera artefacts');
